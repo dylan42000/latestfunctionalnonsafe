@@ -1,0 +1,23 @@
+# Built application files
+*.apk
+*.ap_
+*.aab
+
+# Local configuration file (SDK paths)
+local.properties
+
+# Gradle and Build folders
+.gradle/
+build/
+*/build/
+captures/
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+
+# Mac OS junk files (if applicable)
+.DS_Store
+# Node.js dependencies
+node_modules/

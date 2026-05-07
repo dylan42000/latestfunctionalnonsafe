@@ -1,0 +1,34 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.9/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+Configuration on demand is an incubating feature.
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preFirestickDebugBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsFirestickDebug UP-TO-DATE
+> Task :app:generateFirestickDebugResValues UP-TO-DATE
+> Task :app:generateFirestickDebugResources
+> Task :app:packageFirestickDebugResources
+> Task :app:generateFirestickDebugBuildConfig
+> Task :app:checkFirestickDebugAarMetadata UP-TO-DATE
+> Task :app:mapFirestickDebugSourceSetPaths
+> Task :app:parseFirestickDebugLocalResources
+> Task :app:createFirestickDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksFirestickDebug UP-TO-DATE
+> Task :app:processFirestickDebugMainManifest
+> Task :app:processFirestickDebugManifest
+> Task :app:processFirestickDebugManifestForPackage
+> Task :app:mergeFirestickDebugResources
+> Task :app:dataBindingGenBaseClassesFirestickDebug UP-TO-DATE
+> Task :app:processFirestickDebugResources
+
+> Task :app:kaptGenerateStubsFirestickDebugKotlin
+w: Kapt currently doesn't support language version 2.0+. Falling back to 1.9.
+
+> Task :app:kaptFirestickDebugKotlin
+
+> Task :app:compileFirestickDebugKotlin
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/di/NetworkModule.kt:33:10 'fun setLenient(): GsonBuilder!' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/player/PlayerScreen.kt:469:37 Condition is always 'true'.
+
+BUILD SUCCESSFUL in 20s
+19 actionable tasks: 14 executed, 5 up-to-date

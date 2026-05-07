@@ -1,0 +1,28 @@
+{
+  "version": "2.4.1",
+  "versionCode": 26,
+  "releaseDate": "2026-04-21",
+  "mandatory": false,
+  "minRequiredVersionCode": 25,
+  "changelog": [
+    "OTA reliability hardening",
+    "Settings D-pad navigation fixes",
+    "DVR OTG recording stability improvements",
+    "Database and network performance upgrades"
+  ],
+  "flavors": {
+    "firestick": {
+      "apkUrl": "https://www.dropbox.com/scl/fi/k12nt4wjrisq2nirwbk9b/app-firestick-release.apk?rlkey=k7z3w0v3xsterz6c5lhcjkzkd&st=gjl3tm4j&dl=1",
+      "apkSize": 64382528,
+      "sha256": "654DB64F263B6D9D547ADACE171708B761EABCFB4FDEE902A1C89E0BEE8E9B05"
+    },
+    "premium": {
+      "apkUrl": "https://www.dropbox.com/scl/fi/iue6idhhastyexwiatv00/app-premium-release.apk?rlkey=226lbcd682h3s395qd7zhnx70&st=eht8sf3d&dl=1",
+      "apkSize": 65640880,
+      "sha256": "634A2B38AD6F27E7DF0DFD5E4933B3DD564EC226A47B8AD38A1D0F6D1EEEEA52"
+    }
+  },
+  "apkUrl": "https://www.dropbox.com/scl/fi/k12nt4wjrisq2nirwbk9b/app-firestick-release.apk?rlkey=k7z3w0v3xsterz6c5lhcjkzkd&st=gjl3tm4j&dl=1",
+  "apkSize": 64382528,
+  "sha256": "654DB64F263B6D9D547ADACE171708B761EABCFB4FDEE902A1C89E0BEE8E9B05"
+}

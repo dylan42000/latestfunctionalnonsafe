@@ -1,0 +1,137 @@
+Starting a Gradle Daemon, 8 stopped Daemons could not be reused, use --status for details
+Configuration on demand is an incubating feature.
+> Task :app:buildKotlinToolingMetadata UP-TO-DATE
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preFirestickReleaseBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsFirestickRelease UP-TO-DATE
+> Task :app:generateFirestickReleaseResValues UP-TO-DATE
+> Task :app:generateFirestickReleaseResources UP-TO-DATE
+> Task :app:mergeFirestickReleaseResources UP-TO-DATE
+> Task :app:packageFirestickReleaseResources UP-TO-DATE
+> Task :app:parseFirestickReleaseLocalResources UP-TO-DATE
+> Task :app:dataBindingGenBaseClassesFirestickRelease
+> Task :app:generateFirestickReleaseBuildConfig UP-TO-DATE
+> Task :app:mapFirestickReleaseSourceSetPaths UP-TO-DATE
+> Task :app:createFirestickReleaseCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksFirestickRelease UP-TO-DATE
+> Task :app:checkFirestickReleaseAarMetadata
+> Task :app:processFirestickReleaseMainManifest
+> Task :app:processFirestickReleaseManifest
+> Task :app:javaPreCompileFirestickRelease UP-TO-DATE
+> Task :app:extractProguardFiles UP-TO-DATE
+> Task :app:mergeFirestickReleaseJniLibFolders UP-TO-DATE
+> Task :app:mergeFirestickReleaseArtProfile UP-TO-DATE
+> Task :app:mergeFirestickReleaseStartupProfile UP-TO-DATE
+> Task :app:mergeFirestickReleaseShaders UP-TO-DATE
+> Task :app:compileFirestickReleaseShaders NO-SOURCE
+> Task :app:generateFirestickReleaseAssets UP-TO-DATE
+> Task :app:mergeFirestickReleaseAssets UP-TO-DATE
+> Task :app:compressFirestickReleaseAssets UP-TO-DATE
+> Task :app:extractFirestickReleaseVersionControlInfo UP-TO-DATE
+> Task :app:checkFirestickReleaseDuplicateClasses
+> Task :app:collectFirestickReleaseDependencies
+> Task :app:sdkFirestickReleaseDependencyData
+> Task :app:validateSigningFirestickRelease UP-TO-DATE
+> Task :app:writeFirestickReleaseAppMetadata UP-TO-DATE
+> Task :app:writeFirestickReleaseSigningConfigVersions UP-TO-DATE
+> Task :app:prePremiumReleaseBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsPremiumRelease UP-TO-DATE
+> Task :app:generatePremiumReleaseResValues UP-TO-DATE
+> Task :app:generatePremiumReleaseResources UP-TO-DATE
+> Task :app:mergeFirestickReleaseNativeLibs
+> Task :app:mergePremiumReleaseResources UP-TO-DATE
+> Task :app:packagePremiumReleaseResources UP-TO-DATE
+> Task :app:parsePremiumReleaseLocalResources UP-TO-DATE
+> Task :app:stripFirestickReleaseDebugSymbols
+> Task :app:dataBindingGenBaseClassesPremiumRelease
+> Task :app:generatePremiumReleaseBuildConfig UP-TO-DATE
+> Task :app:extractFirestickReleaseNativeSymbolTables
+> Task :app:processFirestickReleaseManifestForPackage
+> Task :app:checkPremiumReleaseAarMetadata
+> Task :app:mergeFirestickReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:mapPremiumReleaseSourceSetPaths UP-TO-DATE
+> Task :app:createPremiumReleaseCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksPremiumRelease UP-TO-DATE
+> Task :app:processPremiumReleaseMainManifest
+> Task :app:processPremiumReleaseManifest
+> Task :app:javaPreCompilePremiumRelease UP-TO-DATE
+> Task :app:mergePremiumReleaseJniLibFolders UP-TO-DATE
+> Task :app:mergePremiumReleaseArtProfile UP-TO-DATE
+> Task :app:mergePremiumReleaseStartupProfile UP-TO-DATE
+> Task :app:mergePremiumReleaseShaders UP-TO-DATE
+> Task :app:compilePremiumReleaseShaders NO-SOURCE
+> Task :app:generatePremiumReleaseAssets UP-TO-DATE
+> Task :app:mergePremiumReleaseAssets UP-TO-DATE
+> Task :app:compressPremiumReleaseAssets UP-TO-DATE
+> Task :app:extractPremiumReleaseVersionControlInfo UP-TO-DATE
+> Task :app:checkPremiumReleaseDuplicateClasses
+> Task :app:collectPremiumReleaseDependencies
+> Task :app:sdkPremiumReleaseDependencyData
+> Task :app:validateSigningPremiumRelease UP-TO-DATE
+> Task :app:writePremiumReleaseAppMetadata UP-TO-DATE
+> Task :app:writePremiumReleaseSigningConfigVersions UP-TO-DATE
+> Task :app:processPremiumReleaseManifestForPackage
+> Task :app:mergePremiumReleaseNativeLibs
+> Task :app:stripPremiumReleaseDebugSymbols
+> Task :app:extractPremiumReleaseNativeSymbolTables
+> Task :app:mergePremiumReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:processFirestickReleaseResources
+> Task :app:processPremiumReleaseResources
+> Task :app:convertLinkedResourcesToProtoFirestickRelease
+> Task :app:convertLinkedResourcesToProtoPremiumRelease
+> Task :app:kspPremiumReleaseKotlin
+> Task :app:kspFirestickReleaseKotlin
+
+> Task :app:compileFirestickReleaseKotlin FAILED
+e: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/finalattemptcursorover/android/app/src/main/java/com/dylandos/iptv/ultimate/DylandosApp.kt:123:35 Argument type mismatch: actual type is 'kotlin.Long', but 'kotlin.Int' was expected.
+e: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/finalattemptcursorover/android/app/src/main/java/com/dylandos/iptv/ultimate/player/engine/LibVlcEngine.kt:237:37 Unresolved reference 'Slave'.
+e: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/finalattemptcursorover/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/guide/EpgTimelineGrid.kt:457:9 None of the following candidates is applicable:
+fun DrawScope.drawText(textMeasurer: TextMeasurer, text: AnnotatedString, topLeft: Offset = ..., style: TextStyle = ..., overflow: TextOverflow = ..., softWrap: Boolean = ..., maxLines: Int = ..., placeholders: List<AnnotatedString.Range<Placeholder>> = ..., size: Size = ..., blendMode: BlendMode = ...): Unit
+fun DrawScope.drawText(textMeasurer: TextMeasurer, text: String, topLeft: Offset = ..., style: TextStyle = ..., overflow: TextOverflow = ..., softWrap: Boolean = ..., maxLines: Int = ..., size: Size = ..., blendMode: BlendMode = ...): Unit
+e: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/finalattemptcursorover/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/guide/EpgTimelineGrid.kt:604:17 None of the following candidates is applicable:
+fun DrawScope.drawText(textMeasurer: TextMeasurer, text: AnnotatedString, topLeft: Offset = ..., style: TextStyle = ..., overflow: TextOverflow = ..., softWrap: Boolean = ..., maxLines: Int = ..., placeholders: List<AnnotatedString.Range<Placeholder>> = ..., size: Size = ..., blendMode: BlendMode = ...): Unit
+fun DrawScope.drawText(textMeasurer: TextMeasurer, text: String, topLeft: Offset = ..., style: TextStyle = ..., overflow: TextOverflow = ..., softWrap: Boolean = ..., maxLines: Int = ..., size: Size = ..., blendMode: BlendMode = ...): Unit
+
+> Task :app:compilePremiumReleaseKotlin FAILED
+e: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/finalattemptcursorover/android/app/src/main/java/com/dylandos/iptv/ultimate/DylandosApp.kt:123:35 Argument type mismatch: actual type is 'kotlin.Long', but 'kotlin.Int' was expected.
+e: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/finalattemptcursorover/android/app/src/main/java/com/dylandos/iptv/ultimate/player/engine/LibVlcEngine.kt:237:37 Unresolved reference 'Slave'.
+e: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/finalattemptcursorover/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/guide/EpgTimelineGrid.kt:457:9 None of the following candidates is applicable:
+fun DrawScope.drawText(textMeasurer: TextMeasurer, text: AnnotatedString, topLeft: Offset = ..., style: TextStyle = ..., overflow: TextOverflow = ..., softWrap: Boolean = ..., maxLines: Int = ..., placeholders: List<AnnotatedString.Range<Placeholder>> = ..., size: Size = ..., blendMode: BlendMode = ...): Unit
+fun DrawScope.drawText(textMeasurer: TextMeasurer, text: String, topLeft: Offset = ..., style: TextStyle = ..., overflow: TextOverflow = ..., softWrap: Boolean = ..., maxLines: Int = ..., size: Size = ..., blendMode: BlendMode = ...): Unit
+e: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/finalattemptcursorover/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/guide/EpgTimelineGrid.kt:604:17 None of the following candidates is applicable:
+fun DrawScope.drawText(textMeasurer: TextMeasurer, text: AnnotatedString, topLeft: Offset = ..., style: TextStyle = ..., overflow: TextOverflow = ..., softWrap: Boolean = ..., maxLines: Int = ..., placeholders: List<AnnotatedString.Range<Placeholder>> = ..., size: Size = ..., blendMode: BlendMode = ...): Unit
+fun DrawScope.drawText(textMeasurer: TextMeasurer, text: String, topLeft: Offset = ..., style: TextStyle = ..., overflow: TextOverflow = ..., softWrap: Boolean = ..., maxLines: Int = ..., size: Size = ..., blendMode: BlendMode = ...): Unit
+
+FAILURE: Build completed with 2 failures.
+
+1: Task failed with an exception.
+-----------
+* What went wrong:
+Execution failed for task ':app:compileFirestickReleaseKotlin'.
+> A failure occurred while executing org.jetbrains.kotlin.compilerRunner.GradleCompilerRunnerWithWorkers$GradleKotlinCompilerWorkAction
+   > Compilation error. See log for more details
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights.
+> Get more help at https://help.gradle.org.
+==============================================================================
+
+2: Task failed with an exception.
+-----------
+* What went wrong:
+Execution failed for task ':app:compilePremiumReleaseKotlin'.
+> A failure occurred while executing org.jetbrains.kotlin.compilerRunner.GradleCompilerRunnerWithWorkers$GradleKotlinCompilerWorkAction
+   > Compilation error. See log for more details
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights.
+> Get more help at https://help.gradle.org.
+==============================================================================
+
+BUILD FAILED in 44s
+74 actionable tasks: 30 executed, 44 up-to-date

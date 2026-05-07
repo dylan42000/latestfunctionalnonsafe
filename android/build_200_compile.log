@@ -1,0 +1,38 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.9/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+Configuration on demand is an incubating feature.
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preFirestickDebugBuild UP-TO-DATE
+
+> Task :app:dataBindingMergeDependencyArtifactsFirestickDebug
+WARNING: [Processor] Library 'C:\Users\dylan\.gradle\caches\modules-2\files-2.1\androidx.media3\media3-session\1.5.0\3b857c6fe5739141c5a1ef1d8658125df91d1179\media3-session-1.5.0.aar' contains references to both AndroidX and old support library. This seems like the library is partially migrated. Jetifier will try to rewrite the library anyway.
+ Example of androidX reference: 'androidx/media3/session/MediaSession'
+ Example of support library reference: 'android/support/v4/media/session/MediaSessionCompat$Token'
+WARNING: [Processor] Library 'C:\Users\dylan\.gradle\caches\modules-2\files-2.1\androidx.media3\media3-ui\1.5.0\d3c8f8eee6b0ceb7a55c75e3c2c63948948f69d9\media3-ui-1.5.0.aar' contains references to both AndroidX and old support library. This seems like the library is partially migrated. Jetifier will try to rewrite the library anyway.
+ Example of androidX reference: 'androidx/media3/ui/PlayerNotificationManager'
+ Example of support library reference: 'android/support/v4/media/session/MediaSessionCompat$Token'
+
+> Task :app:generateFirestickDebugResValues
+> Task :app:generateFirestickDebugResources
+> Task :app:packageFirestickDebugResources
+> Task :app:generateFirestickDebugBuildConfig
+> Task :app:parseFirestickDebugLocalResources
+> Task :app:checkFirestickDebugAarMetadata
+> Task :app:mapFirestickDebugSourceSetPaths
+> Task :app:createFirestickDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksFirestickDebug
+> Task :app:mergeFirestickDebugResources
+> Task :app:processFirestickDebugMainManifest
+> Task :app:dataBindingGenBaseClassesFirestickDebug
+> Task :app:processFirestickDebugManifest
+> Task :app:processFirestickDebugManifestForPackage
+> Task :app:processFirestickDebugResources
+> Task :app:kspFirestickDebugKotlin
+
+> Task :app:compileFirestickDebugKotlin
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/di/NetworkModule.kt:33:10 'fun setLenient(): GsonBuilder!' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/player/PlayerScreen.kt:497:37 Condition is always 'true'.
+
+BUILD SUCCESSFUL in 38s
+18 actionable tasks: 18 executed

@@ -1,0 +1,144 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.9/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+Configuration on demand is an incubating feature.
+> Task :app:buildKotlinToolingMetadata UP-TO-DATE
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preFirestickReleaseBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsFirestickRelease UP-TO-DATE
+> Task :app:generateFirestickReleaseResValues UP-TO-DATE
+> Task :app:generateFirestickReleaseResources
+> Task :app:packageFirestickReleaseResources
+> Task :app:parseFirestickReleaseLocalResources FROM-CACHE
+> Task :app:generateFirestickReleaseBuildConfig
+> Task :app:checkFirestickReleaseAarMetadata UP-TO-DATE
+> Task :app:mapFirestickReleaseSourceSetPaths
+> Task :app:createFirestickReleaseCompatibleScreenManifests
+> Task :app:extractDeepLinksFirestickRelease UP-TO-DATE
+> Task :app:processFirestickReleaseMainManifest
+> Task :app:processFirestickReleaseManifest
+> Task :app:javaPreCompileFirestickRelease UP-TO-DATE
+> Task :app:extractProguardFiles UP-TO-DATE
+> Task :app:mergeFirestickReleaseJniLibFolders UP-TO-DATE
+> Task :app:mergeFirestickReleaseNativeLibs UP-TO-DATE
+> Task :app:stripFirestickReleaseDebugSymbols UP-TO-DATE
+> Task :app:extractFirestickReleaseNativeSymbolTables UP-TO-DATE
+> Task :app:mergeFirestickReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:checkFirestickReleaseDuplicateClasses UP-TO-DATE
+> Task :app:mergeFirestickReleaseArtProfile UP-TO-DATE
+> Task :app:mergeFirestickReleaseStartupProfile UP-TO-DATE
+> Task :app:mergeFirestickReleaseShaders UP-TO-DATE
+> Task :app:compileFirestickReleaseShaders NO-SOURCE
+> Task :app:generateFirestickReleaseAssets UP-TO-DATE
+> Task :app:mergeFirestickReleaseAssets UP-TO-DATE
+> Task :app:compressFirestickReleaseAssets UP-TO-DATE
+> Task :app:extractFirestickReleaseVersionControlInfo UP-TO-DATE
+> Task :app:collectFirestickReleaseDependencies UP-TO-DATE
+> Task :app:sdkFirestickReleaseDependencyData UP-TO-DATE
+> Task :app:validateSigningFirestickRelease UP-TO-DATE
+> Task :app:writeFirestickReleaseAppMetadata UP-TO-DATE
+> Task :app:writeFirestickReleaseSigningConfigVersions UP-TO-DATE
+> Task :app:prePremiumReleaseBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsPremiumRelease UP-TO-DATE
+> Task :app:generatePremiumReleaseResValues UP-TO-DATE
+> Task :app:generatePremiumReleaseResources
+> Task :app:processFirestickReleaseManifestForPackage
+> Task :app:packagePremiumReleaseResources
+> Task :app:parsePremiumReleaseLocalResources FROM-CACHE
+> Task :app:generatePremiumReleaseBuildConfig
+> Task :app:checkPremiumReleaseAarMetadata UP-TO-DATE
+> Task :app:mapPremiumReleaseSourceSetPaths
+> Task :app:createPremiumReleaseCompatibleScreenManifests
+> Task :app:extractDeepLinksPremiumRelease UP-TO-DATE
+> Task :app:processPremiumReleaseMainManifest
+> Task :app:processPremiumReleaseManifest
+> Task :app:javaPreCompilePremiumRelease UP-TO-DATE
+> Task :app:mergePremiumReleaseJniLibFolders UP-TO-DATE
+> Task :app:mergePremiumReleaseNativeLibs UP-TO-DATE
+> Task :app:stripPremiumReleaseDebugSymbols UP-TO-DATE
+> Task :app:extractPremiumReleaseNativeSymbolTables UP-TO-DATE
+> Task :app:mergePremiumReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:checkPremiumReleaseDuplicateClasses UP-TO-DATE
+> Task :app:mergePremiumReleaseArtProfile UP-TO-DATE
+> Task :app:mergePremiumReleaseStartupProfile UP-TO-DATE
+> Task :app:mergePremiumReleaseShaders UP-TO-DATE
+> Task :app:compilePremiumReleaseShaders NO-SOURCE
+> Task :app:generatePremiumReleaseAssets UP-TO-DATE
+> Task :app:mergePremiumReleaseAssets UP-TO-DATE
+> Task :app:compressPremiumReleaseAssets UP-TO-DATE
+> Task :app:extractPremiumReleaseVersionControlInfo UP-TO-DATE
+> Task :app:collectPremiumReleaseDependencies UP-TO-DATE
+> Task :app:sdkPremiumReleaseDependencyData UP-TO-DATE
+> Task :app:validateSigningPremiumRelease UP-TO-DATE
+> Task :app:processPremiumReleaseManifestForPackage
+> Task :app:writePremiumReleaseAppMetadata UP-TO-DATE
+> Task :app:writePremiumReleaseSigningConfigVersions UP-TO-DATE
+> Task :app:mergeFirestickReleaseResources
+> Task :app:dataBindingGenBaseClassesFirestickRelease UP-TO-DATE
+> Task :app:mergePremiumReleaseResources
+> Task :app:dataBindingGenBaseClassesPremiumRelease UP-TO-DATE
+> Task :app:processFirestickReleaseResources
+> Task :app:processPremiumReleaseResources
+> Task :app:convertLinkedResourcesToProtoFirestickRelease
+> Task :app:convertLinkedResourcesToProtoPremiumRelease
+
+> Task :app:kaptGenerateStubsFirestickReleaseKotlin
+w: Kapt currently doesn't support language version 2.0+. Falling back to 1.9.
+
+> Task :app:kaptGenerateStubsPremiumReleaseKotlin
+w: Kapt currently doesn't support language version 2.0+. Falling back to 1.9.
+
+> Task :app:kaptPremiumReleaseKotlin
+> Task :app:kaptFirestickReleaseKotlin
+
+> Task :app:compilePremiumReleaseKotlin
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/di/NetworkModule.kt:33:10 'fun setLenient(): GsonBuilder!' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/player/PlayerScreen.kt:469:37 Condition is always 'true'.
+
+> Task :app:compileFirestickReleaseKotlin
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/di/NetworkModule.kt:33:10 'fun setLenient(): GsonBuilder!' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/player/PlayerScreen.kt:469:37 Condition is always 'true'.
+
+> Task :app:compilePremiumReleaseJavaWithJavac
+> Task :app:compileFirestickReleaseJavaWithJavac
+> Task :app:hiltAggregateDepsFirestickRelease
+> Task :app:hiltAggregateDepsPremiumRelease FROM-CACHE
+> Task :app:hiltJavaCompileFirestickRelease
+> Task :app:generateFirestickReleaseLintVitalReportModel
+> Task :app:processFirestickReleaseJavaRes
+> Task :app:mergeFirestickReleaseJavaResource UP-TO-DATE
+> Task :app:transformFirestickReleaseClassesWithAsm
+> Task :app:hiltJavaCompilePremiumRelease
+> Task :app:mergeFirestickReleaseGeneratedProguardFiles UP-TO-DATE
+> Task :app:generatePremiumReleaseLintVitalReportModel
+> Task :app:processPremiumReleaseJavaRes
+> Task :app:mergePremiumReleaseJavaResource UP-TO-DATE
+> Task :app:expandFirestickReleaseArtProfileWildcards
+> Task :app:transformPremiumReleaseClassesWithAsm
+> Task :app:mergePremiumReleaseGeneratedProguardFiles UP-TO-DATE
+> Task :app:expandPremiumReleaseArtProfileWildcards
+> Task :app:lintVitalAnalyzeFirestickRelease
+> Task :app:lintVitalAnalyzePremiumRelease
+> Task :app:lintVitalReportFirestickRelease
+> Task :app:lintVitalReportPremiumRelease
+> Task :app:lintVitalFirestickRelease
+> Task :app:lintVitalPremiumRelease
+> Task :app:minifyFirestickReleaseWithR8
+> Task :app:compileFirestickReleaseArtProfile
+> Task :app:shrinkFirestickReleaseRes
+> Task :app:convertShrunkResourcesToBinaryFirestickRelease
+> Task :app:optimizeFirestickReleaseResources
+> Task :app:packageFirestickRelease
+> Task :app:createFirestickReleaseApkListingFileRedirect
+> Task :app:assembleFirestickRelease
+> Task :app:minifyPremiumReleaseWithR8
+> Task :app:compilePremiumReleaseArtProfile
+> Task :app:shrinkPremiumReleaseRes
+> Task :app:convertShrunkResourcesToBinaryPremiumRelease
+> Task :app:optimizePremiumReleaseResources
+> Task :app:packagePremiumRelease
+> Task :app:createPremiumReleaseApkListingFileRedirect
+> Task :app:assemblePremiumRelease
+
+BUILD SUCCESSFUL in 4m 16s
+114 actionable tasks: 61 executed, 3 from cache, 50 up-to-date

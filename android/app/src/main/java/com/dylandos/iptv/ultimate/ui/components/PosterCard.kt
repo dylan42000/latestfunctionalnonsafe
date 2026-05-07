@@ -1,0 +1,228 @@
+package com.dylandos.iptv.ultimate.ui.components
+
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.painter.ColorPainter
+import coil.compose.AsyncImage
+import com.dylandos.iptv.ultimate.ui.theme.DylandosPalette
+
+/**
+ * PosterCard — Premium VOD / Series poster card for the DYLANDOS UI.
+ *
+ * Features:
+ * - 2:3 aspect-ratio poster image with bottom-scrim overlay
+ * - Spring-based scale animation: 1.0 → 1.08 on D-pad focus
+ * - Glowing cyan border on focus
+ * - Star rating badge (top-right)
+ * - Watched checkmark badge (top-left)
+ * - Year label (bottom-left)
+ * - Resume progress bar (bottom edge)
+ * - Title below poster — turns cyan when focused
+ *
+ * @param title          VOD / series title
+ * @param posterUrl      URL of the poster image
+ * @param rating         Formatted rating string, e.g. "8.4" (optional)
+ * @param year           Release year string, e.g. "2024" (optional)
+ * @param resumeProgress Watch-resume progress 0.0–1.0 (hidden if 0)
+ * @param isWatched      Show watched checkmark badge
+ * @param onClick        Called on click/DPAD_CENTER
+ * @param onLongClick    Called on long-press (add to list, etc.)
+ * @param modifier       Modifier chain
+ */
+@Composable
+fun PosterCard(
+    title: String,
+    posterUrl: String? = null,
+    rating: String? = null,
+    year: String? = null,
+    resumeProgress: Float = 0f,
+    isWatched: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+
+    // Spring-based scale: 1.0 at rest → 1.08 when focused
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.08f else 1.0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness    = Spring.StiffnessLow,
+        ),
+        label = "posterCardScale",
+    )
+
+    Column(
+        modifier = modifier
+            .scale(scale)
+            .width(160.dp),
+    ) {
+        // ── Poster image with overlaid badges ────────────────────────────────
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .clip(RoundedCornerShape(12.dp))
+                .onFocusChanged { isFocused = it.isFocused },
+        ) {
+            // Poster image — error/fallback shows a dark surface box instead of invisible gap
+            AsyncImage(
+                model              = posterUrl,
+                contentDescription = title,
+                modifier           = Modifier.fillMaxSize(),
+                contentScale       = ContentScale.Crop,
+                placeholder        = ColorPainter(DylandosPalette.Surface2),
+                error              = ColorPainter(DylandosPalette.Surface2),
+                fallback           = ColorPainter(DylandosPalette.Surface2),
+            )
+
+            // Cyan focus border overlay
+            if (isFocused) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .border(
+                            width = 3.dp,
+                            color = DylandosPalette.Cyan,
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                )
+            }
+
+            // ── Top-right: Rating badge ───────────────────────────────────────
+            if (!rating.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .background(
+                            color = DylandosPalette.SurfaceOverlay,
+                            shape = RoundedCornerShape(6.dp),
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Row(
+                        verticalAlignment     = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            imageVector        = Icons.Default.Star,
+                            contentDescription = null,
+                            modifier           = Modifier.size(12.dp),
+                            tint               = Color(0xFFFFD700),
+                        )
+                        Text(
+                            text     = rating,
+                            style    = MaterialTheme.typography.labelSmall,
+                            color    = DylandosPalette.TextPrimary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+
+            // ── Top-left: Watched badge ───────────────────────────────────────
+            if (isWatched) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .size(24.dp)
+                        .background(DylandosPalette.Success, CircleShape)
+                        .padding(4.dp),
+                ) {
+                    Icon(
+                        imageVector        = Icons.Default.Check,
+                        contentDescription = "Watched",
+                        tint               = Color.White,
+                        modifier           = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+
+            // ── Bottom gradient scrim ─────────────────────────────────────────
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(60.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color(0xCC000000))
+                        )
+                    )
+            )
+
+            // ── Bottom-left: Year label ───────────────────────────────────────
+            if (year != null) {
+                Text(
+                    text     = year,
+                    style    = MaterialTheme.typography.labelSmall,
+                    color    = DylandosPalette.TextSecondary,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(8.dp),
+                )
+            }
+
+            // ── Bottom edge: Resume progress bar ─────────────────────────────
+            if (resumeProgress > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .align(Alignment.BottomCenter),
+                ) {
+                    // Track
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(DylandosPalette.Surface3)
+                    )
+                    // Fill
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fraction = resumeProgress.coerceIn(0f, 1f))
+                            .fillMaxHeight()
+                            .background(
+                                Brush.horizontalGradient(DylandosPalette.GradientPrimary)
+                            )
+                    )
+                }
+            }
+        }
+
+        // ── Title below poster ────────────────────────────────────────────────
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text     = title,
+            style    = MaterialTheme.typography.bodySmall,
+            color    = if (isFocused) DylandosPalette.Cyan else DylandosPalette.TextPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}

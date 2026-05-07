@@ -1,0 +1,59 @@
+Starting a Gradle Daemon, 1 busy and 4 incompatible and 1 stopped Daemons could not be reused, use --status for details
+Configuration on demand is an incubating feature.
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preFirestickDebugBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsFirestickDebug UP-TO-DATE
+> Task :app:generateFirestickDebugResValues UP-TO-DATE
+> Task :app:generateFirestickDebugResources UP-TO-DATE
+> Task :app:mergeFirestickDebugResources UP-TO-DATE
+> Task :app:packageFirestickDebugResources UP-TO-DATE
+> Task :app:parseFirestickDebugLocalResources UP-TO-DATE
+> Task :app:dataBindingGenBaseClassesFirestickDebug UP-TO-DATE
+> Task :app:generateFirestickDebugBuildConfig UP-TO-DATE
+> Task :app:checkFirestickDebugAarMetadata UP-TO-DATE
+> Task :app:mapFirestickDebugSourceSetPaths UP-TO-DATE
+> Task :app:createFirestickDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksFirestickDebug UP-TO-DATE
+> Task :app:processFirestickDebugMainManifest UP-TO-DATE
+> Task :app:processFirestickDebugManifest UP-TO-DATE
+> Task :app:processFirestickDebugManifestForPackage UP-TO-DATE
+> Task :app:processFirestickDebugResources UP-TO-DATE
+> Task :app:prePremiumDebugBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsPremiumDebug UP-TO-DATE
+> Task :app:generatePremiumDebugResValues UP-TO-DATE
+> Task :app:generatePremiumDebugResources UP-TO-DATE
+> Task :app:mergePremiumDebugResources UP-TO-DATE
+> Task :app:packagePremiumDebugResources UP-TO-DATE
+> Task :app:parsePremiumDebugLocalResources UP-TO-DATE
+> Task :app:dataBindingGenBaseClassesPremiumDebug UP-TO-DATE
+> Task :app:generatePremiumDebugBuildConfig UP-TO-DATE
+> Task :app:checkPremiumDebugAarMetadata UP-TO-DATE
+> Task :app:mapPremiumDebugSourceSetPaths UP-TO-DATE
+> Task :app:createPremiumDebugCompatibleScreenManifests UP-TO-DATE
+> Task :app:extractDeepLinksPremiumDebug UP-TO-DATE
+> Task :app:processPremiumDebugMainManifest UP-TO-DATE
+> Task :app:processPremiumDebugManifest UP-TO-DATE
+> Task :app:processPremiumDebugManifestForPackage UP-TO-DATE
+> Task :app:processPremiumDebugResources UP-TO-DATE
+> Task :app:kspFirestickDebugKotlin
+> Task :app:kspPremiumDebugKotlin
+
+> Task :app:compileFirestickDebugKotlin
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/data/util/StorageDetector.kt:35:34 'static fun getExternalFilesDirs(p0: Context, p1: String?): (Array<File!>..Array<out File!>)' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/data/util/StorageDetector.kt:64:34 'static fun getExternalFilesDirs(p0: Context, p1: String?): (Array<File!>..Array<out File!>)' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/data/util/StorageDetector.kt:102:23 'static fun getExternalFilesDirs(p0: Context, p1: String?): (Array<File!>..Array<out File!>)' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/di/NetworkModule.kt:34:10 'fun setLenient(): GsonBuilder!' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/dvr/DvrStoragePickerScreen.kt:234:44 'val Icons.Filled.Help: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.Help.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/update/UpdateViewModel.kt:145:40 'static field ACTION_INSTALL_PACKAGE: String' is deprecated. Deprecated in Java.
+
+> Task :app:compilePremiumDebugKotlin
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/data/util/StorageDetector.kt:35:34 'static fun getExternalFilesDirs(p0: Context, p1: String?): (Array<File!>..Array<out File!>)' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/data/util/StorageDetector.kt:64:34 'static fun getExternalFilesDirs(p0: Context, p1: String?): (Array<File!>..Array<out File!>)' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/data/util/StorageDetector.kt:102:23 'static fun getExternalFilesDirs(p0: Context, p1: String?): (Array<File!>..Array<out File!>)' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/di/NetworkModule.kt:34:10 'fun setLenient(): GsonBuilder!' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/dvr/DvrStoragePickerScreen.kt:234:44 'val Icons.Filled.Help: ImageVector' is deprecated. Use the AutoMirrored version at Icons.AutoMirrored.Filled.Help.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/cursorver/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/update/UpdateViewModel.kt:145:40 'static field ACTION_INSTALL_PACKAGE: String' is deprecated. Deprecated in Java.
+
+BUILD SUCCESSFUL in 43s
+36 actionable tasks: 4 executed, 32 up-to-date

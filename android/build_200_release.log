@@ -1,0 +1,154 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.9/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+Configuration on demand is an incubating feature.
+> Task :app:buildKotlinToolingMetadata
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preFirestickReleaseBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsFirestickRelease
+> Task :app:generateFirestickReleaseResValues FROM-CACHE
+> Task :app:generateFirestickReleaseResources
+> Task :app:packageFirestickReleaseResources
+> Task :app:parseFirestickReleaseLocalResources FROM-CACHE
+> Task :app:generateFirestickReleaseBuildConfig
+> Task :app:checkFirestickReleaseAarMetadata
+> Task :app:mapFirestickReleaseSourceSetPaths
+> Task :app:createFirestickReleaseCompatibleScreenManifests
+> Task :app:extractDeepLinksFirestickRelease FROM-CACHE
+> Task :app:processFirestickReleaseMainManifest
+> Task :app:processFirestickReleaseManifest
+> Task :app:extractProguardFiles
+> Task :app:javaPreCompileFirestickRelease
+> Task :app:mergeFirestickReleaseJniLibFolders
+> Task :app:mergeFirestickReleaseNativeLibs
+> Task :app:checkFirestickReleaseDuplicateClasses
+> Task :app:mergeFirestickReleaseStartupProfile
+> Task :app:mergeFirestickReleaseShaders
+> Task :app:compileFirestickReleaseShaders NO-SOURCE
+> Task :app:generateFirestickReleaseAssets UP-TO-DATE
+> Task :app:mergeFirestickReleaseArtProfile
+> Task :app:mergeFirestickReleaseAssets
+> Task :app:compressFirestickReleaseAssets
+> Task :app:extractFirestickReleaseVersionControlInfo
+> Task :app:collectFirestickReleaseDependencies
+> Task :app:sdkFirestickReleaseDependencyData
+> Task :app:validateSigningFirestickRelease
+> Task :app:writeFirestickReleaseAppMetadata
+> Task :app:writeFirestickReleaseSigningConfigVersions
+> Task :app:prePremiumReleaseBuild UP-TO-DATE
+> Task :app:dataBindingMergeDependencyArtifactsPremiumRelease
+> Task :app:generatePremiumReleaseResValues FROM-CACHE
+> Task :app:generatePremiumReleaseResources
+> Task :app:mergeFirestickReleaseResources
+> Task :app:stripFirestickReleaseDebugSymbols
+> Task :app:dataBindingGenBaseClassesFirestickRelease
+> Task :app:extractFirestickReleaseNativeSymbolTables
+> Task :app:packagePremiumReleaseResources
+> Task :app:mergeFirestickReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:parsePremiumReleaseLocalResources FROM-CACHE
+> Task :app:generatePremiumReleaseBuildConfig
+> Task :app:checkPremiumReleaseAarMetadata
+> Task :app:mapPremiumReleaseSourceSetPaths
+> Task :app:createPremiumReleaseCompatibleScreenManifests
+> Task :app:extractDeepLinksPremiumRelease FROM-CACHE
+> Task :app:processPremiumReleaseMainManifest
+> Task :app:processPremiumReleaseManifest
+> Task :app:javaPreCompilePremiumRelease FROM-CACHE
+> Task :app:mergePremiumReleaseJniLibFolders
+> Task :app:mergePremiumReleaseStartupProfile
+> Task :app:mergePremiumReleaseArtProfile
+> Task :app:mergePremiumReleaseShaders
+> Task :app:compilePremiumReleaseShaders NO-SOURCE
+> Task :app:generatePremiumReleaseAssets UP-TO-DATE
+> Task :app:checkPremiumReleaseDuplicateClasses
+> Task :app:mergePremiumReleaseAssets
+> Task :app:compressPremiumReleaseAssets FROM-CACHE
+> Task :app:extractPremiumReleaseVersionControlInfo
+> Task :app:collectPremiumReleaseDependencies
+> Task :app:sdkPremiumReleaseDependencyData
+> Task :app:validateSigningPremiumRelease
+> Task :app:writePremiumReleaseAppMetadata
+> Task :app:writePremiumReleaseSigningConfigVersions
+> Task :app:processPremiumReleaseManifestForPackage
+> Task :app:processFirestickReleaseManifestForPackage
+> Task :app:mergePremiumReleaseNativeLibs
+> Task :app:processFirestickReleaseResources
+> Task :app:convertLinkedResourcesToProtoFirestickRelease
+> Task :app:mergePremiumReleaseResources
+> Task :app:dataBindingGenBaseClassesPremiumRelease FROM-CACHE
+> Task :app:stripPremiumReleaseDebugSymbols
+> Task :app:extractPremiumReleaseNativeSymbolTables FROM-CACHE
+> Task :app:mergePremiumReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:processPremiumReleaseResources
+> Task :app:convertLinkedResourcesToProtoPremiumRelease
+> Task :app:kspFirestickReleaseKotlin
+> Task :app:kspPremiumReleaseKotlin
+
+> Task :app:compileFirestickReleaseKotlin
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/di/NetworkModule.kt:33:10 'fun setLenient(): GsonBuilder!' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/player/PlayerScreen.kt:497:37 Condition is always 'true'.
+
+> Task :app:compilePremiumReleaseKotlin
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/di/NetworkModule.kt:33:10 'fun setLenient(): GsonBuilder!' is deprecated. Deprecated in Java.
+w: file:///D:/downloads/ULTIMATE%20IPTV%20NEW%20FUTURE/Ultimate%20iptv%20Pro/android/app/src/main/java/com/dylandos/iptv/ultimate/ui/screens/player/PlayerScreen.kt:497:37 Condition is always 'true'.
+
+> Task :app:compileFirestickReleaseJavaWithJavac
+
+> Task :app:hiltAggregateDepsFirestickRelease
+WARNING: [Processor] Library 'C:\Users\dylan\.gradle\caches\8.9\transforms\81c87a7c7e9800ab0004efa083154991\transformed\leanback-1.0.0-api.jar' contains references to both AndroidX and old support library. This seems like the library is partially migrated. Jetifier will try to rewrite the library anyway.
+ Example of androidX reference: 'androidx/leanback/media/MediaControllerAdapter$2'
+ Example of support library reference: 'android/support/v4/media/MediaMetadataCompat'
+WARNING: [Processor] Library 'C:\Users\dylan\.gradle\caches\8.9\transforms\9a181b488ef9ab5290619719abfa404c\transformed\media-1.7.0-api.jar' contains references to both AndroidX and old support library. This seems like the library is partially migrated. Jetifier will try to rewrite the library anyway.
+ Example of androidX reference: 'androidx/versionedparcelable/VersionedParcel'
+ Example of support library reference: 'android/support/v4/media/AudioAttributesCompatParcelizer'
+WARNING: [Processor] Library 'C:\Users\dylan\.gradle\caches\8.9\transforms\67ad43706757706628eb1584d68f0af1\transformed\core-1.15.0-api.jar' contains references to both AndroidX and old support library. This seems like the library is partially migrated. Jetifier will try to rewrite the library anyway.
+ Example of androidX reference: 'androidx/core/util/Supplier'
+ Example of support library reference: 'android/support/v4/app/INotificationSideChannel$Default'
+WARNING: [Processor] Library 'C:\Users\dylan\.gradle\caches\8.9\transforms\1a0f0ef569578c0a575e2955a5470092\transformed\jetified-media3-session-1.5.0-api.jar' contains references to both AndroidX and old support library. This seems like the library is partially migrated. Jetifier will try to rewrite the library anyway.
+ Example of androidX reference: 'androidx/media3/session/MediaSession'
+ Example of support library reference: 'android/support/v4/media/session/MediaSessionCompat$Token'
+WARNING: [Processor] Library 'C:\Users\dylan\.gradle\caches\8.9\transforms\946b3a629e3af17093c211e6445258bd\transformed\jetified-media3-ui-1.5.0-api.jar' contains references to both AndroidX and old support library. This seems like the library is partially migrated. Jetifier will try to rewrite the library anyway.
+ Example of androidX reference: 'androidx/media3/ui/PlayerNotificationManager'
+ Example of support library reference: 'android/support/v4/media/session/MediaSessionCompat$Token'
+
+> Task :app:compilePremiumReleaseJavaWithJavac
+> Task :app:hiltJavaCompileFirestickRelease
+> Task :app:generateFirestickReleaseLintVitalReportModel
+> Task :app:processFirestickReleaseJavaRes
+> Task :app:hiltAggregateDepsPremiumRelease FROM-CACHE
+> Task :app:mergeFirestickReleaseJavaResource
+> Task :app:transformFirestickReleaseClassesWithAsm
+> Task :app:hiltJavaCompilePremiumRelease
+> Task :app:mergeFirestickReleaseGeneratedProguardFiles
+> Task :app:generatePremiumReleaseLintVitalReportModel
+> Task :app:processPremiumReleaseJavaRes
+> Task :app:expandFirestickReleaseArtProfileWildcards
+> Task :app:mergePremiumReleaseJavaResource
+> Task :app:transformPremiumReleaseClassesWithAsm
+> Task :app:mergePremiumReleaseGeneratedProguardFiles
+> Task :app:expandPremiumReleaseArtProfileWildcards
+> Task :app:lintVitalAnalyzeFirestickRelease
+> Task :app:lintVitalAnalyzePremiumRelease
+> Task :app:lintVitalReportFirestickRelease
+> Task :app:lintVitalReportPremiumRelease
+> Task :app:lintVitalFirestickRelease
+> Task :app:lintVitalPremiumRelease
+> Task :app:minifyFirestickReleaseWithR8
+> Task :app:compileFirestickReleaseArtProfile
+> Task :app:shrinkFirestickReleaseRes
+> Task :app:convertShrunkResourcesToBinaryFirestickRelease
+> Task :app:optimizeFirestickReleaseResources
+> Task :app:packageFirestickRelease
+> Task :app:createFirestickReleaseApkListingFileRedirect
+> Task :app:assembleFirestickRelease
+> Task :app:minifyPremiumReleaseWithR8
+> Task :app:compilePremiumReleaseArtProfile
+> Task :app:shrinkPremiumReleaseRes
+> Task :app:convertShrunkResourcesToBinaryPremiumRelease
+> Task :app:optimizePremiumReleaseResources
+> Task :app:packagePremiumRelease
+> Task :app:createPremiumReleaseApkListingFileRedirect
+> Task :app:assemblePremiumRelease
+
+BUILD SUCCESSFUL in 4m 18s
+112 actionable tasks: 101 executed, 11 from cache
