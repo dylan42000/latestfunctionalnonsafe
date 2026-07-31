@@ -1,8 +1,9 @@
 // ─── DYLANDOS IPTV ULTIMATE — Electron Main Process ─────────────────────────
-const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, powerSaveBlocker, session, globalShortcut } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, powerSaveBlocker, session, globalShortcut, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs/promises');
 const fsSync = require('fs');
+const zlib = require('zlib');
 const { spawn } = require('child_process');
 // mpvManager.cjs exports a ready-made singleton — require directly
 const mpvManager = require('./mpvManager.cjs');
@@ -44,6 +45,18 @@ app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling');
 // Without enable-transparent-visuals the DWM ignores the window transparency.
 // Without disable-gpu-sandbox MPV's D3D11 surface may fail to share with Chromium.
 // Without disable-color-correct-rendering color management can corrupt alpha.
+//
+// Reliability matrix (Windows):
+//   Default  = transparent:true + #00000000  → MPV --wid embed (preferred)
+//   Opaque   = DYLANDOS_OPAQUE_WINDOW=1 or settings.opaqueWindow → solid black
+//              Chromium canvas; MPV still embeds via --wid but OSD may cover
+//              video unless React leaves a transparent hole (not recommended).
+//   GPU flags stay enabled either way for DWM stability.
+const useOpaqueWindow =
+  process.env.DYLANDOS_OPAQUE_WINDOW === '1' ||
+  process.env.DYLANDOS_OPAQUE_WINDOW === 'true' ||
+  bootstrapSettings.opaqueWindow === true;
+
 app.commandLine.appendSwitch('enable-transparent-visuals');
 app.commandLine.appendSwitch('disable-gpu-sandbox');
 app.commandLine.appendSwitch('disable-color-correct-rendering');
@@ -73,6 +86,8 @@ const DEFAULT_REMOTE_FETCH_HEADERS = {
 
 const SETTINGS_FILE = 'settings.json';
 const DATA_DIR = path.join(app.getPath('userData'), 'data');
+/** @type {Map<string, AbortController>} */
+const activeNetFetches = new Map();
 const DVR_LIBRARY_FILE = 'dvr-library.json';
 
 // ── DVR runtime state ───────────────────────────────────────────────────────
@@ -168,18 +183,28 @@ async function fetchRemoteResource(url, {
   headers = {},
   timeoutMs,
   responseType = 'text',
+  signal,
 } = {}) {
   const safeUrl = normalizeRemoteUrl(url);
   try {
+    const controllers = [];
+    if (signal) controllers.push(signal);
+    if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+      controllers.push(AbortSignal.timeout(timeoutMs));
+    }
+    const combinedSignal = controllers.length === 0
+      ? undefined
+      : controllers.length === 1
+        ? controllers[0]
+        : AbortSignal.any(controllers);
+
     const response = await fetch(safeUrl, {
       method: 'GET',
       headers: {
         ...DEFAULT_REMOTE_FETCH_HEADERS,
         ...headers,
       },
-      signal: typeof timeoutMs === 'number' && timeoutMs > 0
-        ? AbortSignal.timeout(timeoutMs)
-        : undefined,
+      signal: combinedSignal,
       cache: 'no-store',
       redirect: 'follow',
     });
@@ -192,9 +217,34 @@ async function fetchRemoteResource(url, {
       return response.json();
     }
 
-    return response.text();
+    // XMLTV public feeds are often .xml.gz. Node fetch only auto-unzips
+    // Content-Encoding:gzip — not URL-suffixed gzip payloads.
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const encoding = String(response.headers.get('content-encoding') || '').toLowerCase();
+    const urlLooksGz = safeUrl.split('?')[0].toLowerCase().endsWith('.gz');
+    const magicGz = buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
+    // Only gunzip when the payload is actually gzip. Node may already inflate
+    // Content-Encoding:gzip bodies while leaving the header set.
+    const needsGunzip = magicGz || (urlLooksGz && !buffer.toString('utf8', 0, 64).includes('<'));
+
+    let text;
+    if (needsGunzip) {
+      try {
+        text = zlib.gunzipSync(buffer).toString('utf8');
+      } catch {
+        // Some servers already decompressed but still set Content-Encoding.
+        text = buffer.toString('utf8');
+      }
+    } else {
+      text = buffer.toString('utf8');
+    }
+
+    return text;
   } catch (err) {
     if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      if (signal?.aborted) {
+        throw err;
+      }
       const suffix = typeof timeoutMs === 'number' && timeoutMs > 0
         ? ` after ${timeoutMs}ms`
         : '';
@@ -217,6 +267,7 @@ async function loadMainSettings() {
 // ── Window Creation ──────────────────────────────────────────────────────────
 
 function createWindow() {
+  const opaque = useOpaqueWindow || appSettings.opaqueWindow === true;
   win = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -224,9 +275,12 @@ function createWindow() {
     minHeight: 600,
     frame: false,
     titleBarStyle: 'hidden',
-    backgroundColor: '#00000000',  // Fully transparent — MPV child window (via --wid) renders below React OSD
+    // Transparent mode lets MPV --wid child surface show through React OSD.
+    // Opaque fallback (env DYLANDOS_OPAQUE_WINDOW=1) reduces HWND/DWM fragility
+    // on some GPU drivers at the cost of embed visibility unless UI leaves holes.
+    backgroundColor: opaque ? '#0a0e18' : '#00000000',
     show: false,
-    transparent: true,        // Required: transparent OSD areas let MPV's child surface show through
+    transparent: !opaque,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -237,7 +291,9 @@ function createWindow() {
 
   // Re-assert transparent backdrop at runtime; some Windows/DWM paths ignore
   // constructor-only backgroundColor after wake/restart cycles.
-  win.setBackgroundColor('#00000000');
+  if (!opaque) {
+    win.setBackgroundColor('#00000000');
+  }
 
   // Load app
   const isDev = !app.isPackaged;
@@ -450,11 +506,23 @@ function setupJumpList() {
 
 function setupAutoUpdater() {
   try {
+    // Skip silent update checks for unpackaged/dev builds — avoids noisy errors
+    // and accidental GitHub API hits without a published channel.
+    if (!app.isPackaged) {
+      console.log('[AutoUpdater] Skipped (unpackaged / electron:dev)');
+      ipcMain.handle('update:check', async () => ({ skipped: true, reason: 'unpackaged' }));
+      ipcMain.handle('update:install-and-restart', () => ({ skipped: true }));
+      return;
+    }
+
     const { autoUpdater } = require('electron-updater');
 
     autoUpdater.autoDownload = true;
     autoUpdater.autoInstallOnAppQuit = true;
     autoUpdater.allowDowngrade = false;
+    // Unsigned / SmartScreen builds: still allow updates; signing is optional
+    // via CSC_* env (see docs/WINDOWS_CODE_SIGNING.md). Do not invent certs.
+    autoUpdater.allowPrerelease = false;
 
     autoUpdater.on('checking-for-update', () => {
       win?.webContents.send('update:checking');
@@ -489,25 +557,38 @@ function setupAutoUpdater() {
 
     autoUpdater.on('error', (err) => {
       console.error('[AutoUpdater] Error:', err);
-      win?.webContents.send('update:error', { message: err.message });
+      win?.setProgressBar(-1);
+      win?.webContents.send('update:error', { message: err.message || String(err) });
     });
 
     // IPC handlers
     ipcMain.handle('update:check', async () => {
-      return autoUpdater.checkForUpdates();
+      try {
+        return await autoUpdater.checkForUpdates();
+      } catch (err) {
+        const message = err?.message || String(err);
+        win?.webContents.send('update:error', { message });
+        return { error: message };
+      }
     });
 
     ipcMain.handle('update:install-and-restart', () => {
-      app.isQuitting = true;
-      autoUpdater.quitAndInstall(true, true);
+      try {
+        app.isQuitting = true;
+        autoUpdater.quitAndInstall(true, true);
+        return { ok: true };
+      } catch (err) {
+        return { error: err?.message || String(err) };
+      }
     });
 
-    // Check on startup (3 second delay)
+    // Check on startup (5 second delay — give window/network time)
     setTimeout(() => {
       autoUpdater.checkForUpdates().catch((err) => {
         console.warn('[AutoUpdater] Check failed:', err.message);
+        win?.webContents.send('update:error', { message: err.message });
       });
-    }, 3000);
+    }, 5000);
 
     // Periodic check every 4 hours
     setInterval(() => {
@@ -516,6 +597,10 @@ function setupAutoUpdater() {
 
   } catch (err) {
     console.warn('[AutoUpdater] Not available:', err.message);
+    try {
+      ipcMain.handle('update:check', async () => ({ error: err.message }));
+      ipcMain.handle('update:install-and-restart', () => ({ error: err.message }));
+    } catch { /* handlers may already exist */ }
   }
 }
 
@@ -606,19 +691,74 @@ function setupIPC() {
     await fs.writeFile(filePath, String(data), 'utf8');
     return true;
   });
-  ipcMain.handle('net:fetch-json', async (_e, { url, headers, timeoutMs } = {}) => {
-    return fetchRemoteResource(url, {
-      headers,
-      timeoutMs,
-      responseType: 'json',
+
+  // ── Cloud backup dialogs (file-based export/import) ─────────────────────
+  ipcMain.handle('dialog:show-save', async (_e, options = {}) => {
+    if (!win) return null;
+    const result = await dialog.showSaveDialog(win, {
+      defaultPath: options.defaultPath,
+      filters: options.filters || [{ name: 'JSON', extensions: ['json'] }],
     });
+    return result.canceled ? null : result.filePath;
   });
-  ipcMain.handle('net:fetch-text', async (_e, { url, headers, timeoutMs } = {}) => {
-    return fetchRemoteResource(url, {
-      headers,
-      timeoutMs,
-      responseType: 'text',
+  ipcMain.handle('dialog:show-open', async (_e, options = {}) => {
+    if (!win) return null;
+    const result = await dialog.showOpenDialog(win, {
+      filters: options.filters || [{ name: 'JSON', extensions: ['json'] }],
+      properties: options.properties || ['openFile'],
     });
+    if (result.canceled || !result.filePaths?.length) return null;
+    return result.filePaths[0];
+  });
+  ipcMain.handle('fs:write-file', async (_e, { path: filePath, data } = {}) => {
+    if (!filePath || typeof filePath !== 'string') throw new Error('Invalid path');
+    await fs.writeFile(filePath, String(data ?? ''), 'utf8');
+    return true;
+  });
+  ipcMain.handle('fs:read-file', async (_e, { path: filePath } = {}) => {
+    if (!filePath || typeof filePath !== 'string') throw new Error('Invalid path');
+    return fs.readFile(filePath, 'utf8');
+  });
+  ipcMain.handle('net:fetch-json', async (_e, { url, headers, timeoutMs, requestId } = {}) => {
+    const controller = new AbortController();
+    if (requestId) {
+      activeNetFetches.set(String(requestId), controller);
+    }
+    try {
+      return await fetchRemoteResource(url, {
+        headers,
+        timeoutMs,
+        responseType: 'json',
+        signal: controller.signal,
+      });
+    } finally {
+      if (requestId) activeNetFetches.delete(String(requestId));
+    }
+  });
+  ipcMain.handle('net:fetch-text', async (_e, { url, headers, timeoutMs, requestId } = {}) => {
+    const controller = new AbortController();
+    if (requestId) {
+      activeNetFetches.set(String(requestId), controller);
+    }
+    try {
+      return await fetchRemoteResource(url, {
+        headers,
+        timeoutMs,
+        responseType: 'text',
+        signal: controller.signal,
+      });
+    } finally {
+      if (requestId) activeNetFetches.delete(String(requestId));
+    }
+  });
+  ipcMain.handle('net:abort', async (_e, { requestId } = {}) => {
+    const controller = activeNetFetches.get(String(requestId || ''));
+    if (controller) {
+      controller.abort();
+      activeNetFetches.delete(String(requestId));
+      return { aborted: true };
+    }
+    return { aborted: false };
   });
 
   // ─── MPV Video Canvas Handlers ───────────────────────────────────────────
@@ -716,10 +856,38 @@ function setupIPC() {
       programTitle = 'Recording',
       durationSeconds,
       customOutputDir,
+      recordingId: requestedRecordingId,
     } = payload;
 
     if (typeof streamUrl !== 'string' || !streamUrl.trim()) {
       return { success: false, error: 'Invalid stream URL' };
+    }
+
+    const outputDir = typeof customOutputDir === 'string' && customOutputDir.trim()
+      ? customOutputDir.trim()
+      : getDvrDir();
+
+    try {
+      fsSync.mkdirSync(outputDir, { recursive: true });
+      const probePath = path.join(outputDir, `.dylandos_write_probe_${process.pid}_${Date.now()}`);
+      fsSync.writeFileSync(probePath, 'ok');
+      fsSync.unlinkSync(probePath);
+    } catch (err) {
+      return { success: false, error: `Recording folder is not writable: ${err.message}` };
+    }
+
+    const recordingId = typeof requestedRecordingId === 'string' && /^[A-Za-z0-9_-]{3,120}$/.test(requestedRecordingId)
+      ? requestedRecordingId
+      : `rec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    if (recordings.has(recordingId)) {
+      return { success: true, recordingId, duplicate: true, activeCount: recordings.size, maxConcurrent: MAX_CONCURRENT_RECORDINGS };
+    }
+
+    for (const [id, active] of recordings.entries()) {
+      if (active.meta.streamUrl === streamUrl) {
+        return { success: true, recordingId: id, duplicate: true, activeCount: recordings.size, maxConcurrent: MAX_CONCURRENT_RECORDINGS };
+      }
     }
 
     if (recordings.size >= MAX_CONCURRENT_RECORDINGS) {
@@ -730,18 +898,11 @@ function setupIPC() {
       };
     }
 
-    const outputDir = typeof customOutputDir === 'string' && customOutputDir.trim()
-      ? customOutputDir.trim()
-      : getDvrDir();
-
-    fsSync.mkdirSync(outputDir, { recursive: true });
-
     const safeChannel = sanitizeFileName(channelName, 'Channel');
     const safeProgram = sanitizeFileName(programTitle, 'Recording');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const filename = `${safeChannel} - ${safeProgram} - ${stamp}.ts`;
     const outputPath = path.join(outputDir, filename);
-    const recordingId = `rec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     const args = [
       '-hide_banner',
@@ -796,6 +957,9 @@ function setupIPC() {
       meta,
       startMs: startedAt,
       outputPath,
+      stopRequested: false,
+      lastBytes: 0,
+      progressTimer: null,
     });
 
     win?.webContents.send('dvr:started', {
@@ -810,6 +974,7 @@ function setupIPC() {
       if (!active) return;
 
       recordings.delete(recordingId);
+      if (active.progressTimer) clearInterval(active.progressTimer);
 
       let size = 0;
       try {
@@ -822,16 +987,19 @@ function setupIPC() {
       const elapsedSeconds = Math.max(1, Math.round((Date.now() - active.startMs) / 1000));
       const completedMeta = {
         ...active.meta,
-        status: code === 0 ? 'completed' : 'error',
+        // A user stop may produce a non-zero FFmpeg exit on some providers even
+        // though a valid partial transport stream was flushed to disk.
+        status: size > 0 ? 'completed' : 'error',
         size,
         durationSeconds: active.meta.durationSeconds ?? elapsedSeconds,
+        stopReason: active.stopRequested ? 'user' : (code === 0 ? 'finished' : 'ffmpeg-error'),
       };
 
       await saveRecordingToLibrary(completedMeta);
 
       win?.webContents.send('dvr:completed', {
         recordingId,
-        success: code === 0,
+        success: size > 0,
         code,
         meta: completedMeta,
       });
@@ -844,6 +1012,22 @@ function setupIPC() {
         message: text,
       });
     });
+
+    const progressTimer = setInterval(async () => {
+      const active = recordings.get(recordingId);
+      if (!active) return;
+      let bytes = active.lastBytes || 0;
+      try { bytes = (await fs.stat(outputPath)).size; } catch { /* writer may not have opened yet */ }
+      active.lastBytes = bytes;
+      active.meta.size = bytes;
+      win?.webContents.send('dvr:progress', {
+        recordingId,
+        bytesWritten: bytes,
+        elapsedSeconds: Math.max(0, Math.floor((Date.now() - active.startMs) / 1000)),
+      });
+    }, 2000);
+    const activeSlot = recordings.get(recordingId);
+    if (activeSlot) activeSlot.progressTimer = progressTimer;
 
     return {
       success: true,
@@ -859,8 +1043,10 @@ function setupIPC() {
   ipcMain.handle('dvr:stop', async (_e, recordingId) => {
     const active = recordings.get(recordingId);
     if (!active) {
-      return { success: false, error: 'Recording not found' };
+      return { success: true, alreadyStopped: true };
     }
+
+    active.stopRequested = true;
 
     try {
       active.process.stdin?.write('q\n');
@@ -883,6 +1069,7 @@ function setupIPC() {
     for (const id of ids) {
       const active = recordings.get(id);
       if (!active) continue;
+      active.stopRequested = true;
       try {
         active.process.stdin?.write('q\n');
       } catch {
@@ -937,9 +1124,17 @@ function setupIPC() {
     if (typeof dir !== 'string' || !dir.trim()) {
       return { success: false, error: 'Invalid directory' };
     }
-    dvrOutputDir = dir.trim();
-    fsSync.mkdirSync(dvrOutputDir, { recursive: true });
-    return { success: true, outputDir: dvrOutputDir };
+    const candidate = path.resolve(dir.trim());
+    try {
+      fsSync.mkdirSync(candidate, { recursive: true });
+      const probePath = path.join(candidate, `.dylandos_write_probe_${process.pid}_${Date.now()}`);
+      fsSync.writeFileSync(probePath, 'ok');
+      fsSync.unlinkSync(probePath);
+      dvrOutputDir = candidate;
+      return { success: true, outputDir: dvrOutputDir };
+    } catch (err) {
+      return { success: false, error: `Folder is not writable: ${err.message}` };
+    }
   });
 
   ipcMain.handle('dvr:status', async () => ({
@@ -1040,9 +1235,48 @@ function setupIPC() {
   ipcMain.handle('mpv:screenshot', async () => ensureMpvReady() ? mpvManager.takeScreenshot() : null);
   ipcMain.handle('mpv:get-state', async () => ensureMpvReady() ? mpvManager.getPlaybackState() : null);
 
-  ipcMain.handle('mpv:send-raw-command', async (_e, { command, args }) =>
-    ensureMpvReady() ? mpvManager.sendRawCommand(command, args ?? []) : null
-  );
+  ipcMain.handle('mpv:send-raw-command', async (_e, { command, args } = {}) => {
+    const allowed = new Set([
+      'show-text',
+      'show-progress',
+      'osd-msg',
+      'osd-msg-bar',
+      'cycle',
+      'cycle-values',
+      'add',
+      'multiply',
+      'set',
+      'seek',
+      'revert-seek',
+      'frame-step',
+      'frame-back-step',
+      'screenshot',
+      'screenshot-to-file',
+      'playlist-next',
+      'playlist-prev',
+      'playlist-play-index',
+      'stop',
+      'quit', // allowed but rarely used from UI; still safer than run/loadfile
+    ]);
+    const cmd = String(command || '').trim().toLowerCase();
+    if (!allowed.has(cmd)) {
+      console.warn('[main] Blocked mpv:send-raw-command:', command);
+      return { ok: false, error: `Command not allowlisted: ${command}` };
+    }
+    // Block dangerous `set`/`run`-style payloads that escape the allowlist via args
+    if (cmd === 'set') {
+      const prop = String(args?.[0] ?? '').toLowerCase();
+      const blockedProps = new Set([
+        'script', 'scripts', 'input-commands', 'input-ipc-server',
+        'ytdl-path', 'audio-file', 'sub-file', 'vo', 'ao',
+      ]);
+      if (blockedProps.has(prop)) {
+        return { ok: false, error: `Property not allowlisted: ${prop}` };
+      }
+    }
+    return ensureMpvReady() ? mpvManager.sendRawCommand(command, args ?? []) : null;
+  });
+
 
   // Force Windows DWM to re-composite the transparent main window.
   // Called from MpvPlayer after the backing window is shown — fixes the case where
@@ -1090,20 +1324,41 @@ function setupIPC() {
     // Simple pip HTML that plays the stream via hls.js
     const pipHtml = `<!DOCTYPE html>
 <html style="margin:0;padding:0;background:#000;overflow:hidden">
-<head><title>${String(title || 'PiP').replace(/</g,'&lt;')}</title></head>
+<head><title>${String(title || 'PiP').replace(/</g,'&lt;')}</title>
+<style>
+  #bar{position:fixed;top:0;left:0;right:0;height:28px;display:flex;align-items:center;gap:8px;
+    padding:0 8px;background:rgba(0,0,0,.7);color:#fff;font:12px system-ui;z-index:2;
+    -webkit-app-region:drag;cursor:move}
+  #bar button{-webkit-app-region:no-drag;background:transparent;border:0;color:#9ca3af;cursor:pointer;font-size:14px}
+  #bar button:hover{color:#fff}
+  #v{width:100%;height:100vh;object-fit:contain;background:#000}
+</style>
+</head>
 <body style="margin:0;padding:0;background:#000">
-  <video id="v" style="width:100%;height:100vh;object-fit:contain" autoplay muted></video>
+  <div id="bar"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${String(title || 'PiP').replace(/</g,'&lt;')}</span>
+    <button id="mute" title="Mute">🔊</button>
+    <button id="close" title="Close">✕</button></div>
+  <video id="v" style="width:100%;height:100vh;object-fit:contain" autoplay></video>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@latest/dist/hls.min.js"></script>
   <script>
     var v = document.getElementById('v');
     var src = ${JSON.stringify(url || '')};
-    if (Hls.isSupported()) {
-      var hls = new Hls(); hls.loadSource(src); hls.attachMedia(v);
+    var muted = false;
+    v.muted = false;
+    if (window.Hls && Hls.isSupported()) {
+      var hls = new Hls({ enableWorker: true, lowLatencyMode: true });
+      hls.loadSource(src); hls.attachMedia(v);
+      hls.on(Hls.Events.MANIFEST_PARSED, function(){ v.play().catch(function(){}); });
     } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
-      v.src = src;
+      v.src = src; v.play().catch(function(){});
+    } else {
+      v.src = src; v.play().catch(function(){});
     }
-    v.play().catch(function(){});
-    // Close on double-click
+    document.getElementById('close').onclick = function(){ window.close(); };
+    document.getElementById('mute').onclick = function(){
+      muted = !muted; v.muted = muted;
+      this.textContent = muted ? '🔇' : '🔊';
+    };
     v.addEventListener('dblclick', function() { window.close(); });
   </script>
 </body></html>`;
@@ -1147,8 +1402,14 @@ function setupIPC() {
   });
 
   // ── VOD Download via FFmpeg ───────────────────────────────────────────────
+  /** @type {Map<string, import('child_process').ChildProcess>} */
+  const vodDownloadProcs = new Map();
+
   ipcMain.handle('vod:download', async (_e, { id, url, title } = {}) => {
     if (!url || !id) return { error: 'Missing url or id' };
+    if (vodDownloadProcs.has(String(id))) {
+      return { error: 'Download already in progress for this id' };
+    }
     const safeTitle = (title || 'download').replace(/[^a-z0-9_\-. ]/gi, '_').slice(0, 80);
     const { app: electronApp } = require('electron');
     const downloadsDir = electronApp.getPath('downloads');
@@ -1163,6 +1424,9 @@ function setupIPC() {
         resolve({ error: err.message });
         return;
       }
+
+      vodDownloadProcs.set(String(id), child);
+      let cancelled = false;
 
       // Parse progress from FFmpeg stderr
       let duration = 0;
@@ -1179,17 +1443,54 @@ function setupIPC() {
       });
 
       child.on('close', (code) => {
+        vodDownloadProcs.delete(String(id));
+        if (cancelled) {
+          resolve({ error: 'cancelled', cancelled: true });
+          return;
+        }
         if (code === 0) resolve({ filePath: outFile });
         else resolve({ error: `FFmpeg exited with code ${code}` });
       });
 
-      child.on('error', (err) => resolve({ error: err.message }));
+      child.on('error', (err) => {
+        vodDownloadProcs.delete(String(id));
+        resolve({ error: err.message });
+      });
+
+      // Expose cancel flag via process map metadata
+      child._dylandosCancel = () => {
+        cancelled = true;
+        try {
+          if (process.platform === 'win32') {
+            spawn('taskkill', ['/pid', String(child.pid), '/f', '/t'], { windowsHide: true });
+          } else {
+            child.kill('SIGTERM');
+          }
+        } catch {
+          try { child.kill(); } catch { /* ignore */ }
+        }
+      };
     });
   });
 
   ipcMain.handle('vod:cancel', (_e, { id } = {}) => {
-    // Individual process tracking not implemented — VOD downloads are fire-and-forget
-    // The renderer-side manager marks it as cancelled immediately
+    const child = vodDownloadProcs.get(String(id || ''));
+    if (!child) return { ok: false, error: 'No active download for id' };
+    if (typeof child._dylandosCancel === 'function') {
+      child._dylandosCancel();
+    } else {
+      try {
+        if (process.platform === 'win32' && child.pid) {
+          spawn('taskkill', ['/pid', String(child.pid), '/f', '/t'], { windowsHide: true });
+        } else {
+          child.kill('SIGTERM');
+        }
+      } catch {
+        try { child.kill(); } catch { /* ignore */ }
+      }
+    }
+    vodDownloadProcs.delete(String(id));
+    win?.webContents.send('vod:progress', { id, progress: 0, cancelled: true });
     return { ok: true };
   });
 }

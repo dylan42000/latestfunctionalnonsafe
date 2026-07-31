@@ -3,6 +3,9 @@ package com.dylandos.iptv.ultimate.ui.screens.search
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.dylandos.iptv.ultimate.data.db.dao.WatchHistoryDao
+import com.dylandos.iptv.ultimate.data.db.dao.FavoriteDao
+import com.dylandos.iptv.ultimate.data.db.dao.CustomListDao
+import com.dylandos.iptv.ultimate.data.db.entity.CustomListItemEntity
 import com.dylandos.iptv.ultimate.data.filter.ContentFilterRepository
 import com.dylandos.iptv.ultimate.data.model.XtreamChannel
 import com.dylandos.iptv.ultimate.data.model.XtreamMovie
@@ -28,14 +31,56 @@ data class SearchResults(
 class SearchViewModel @Inject constructor(
     private val xtreamRepository: XtreamRepository,
     private val contentFilterRepository: ContentFilterRepository,
-    private val watchHistoryDao: WatchHistoryDao
+    private val watchHistoryDao: WatchHistoryDao,
+    private val favoriteDao: FavoriteDao,
+    private val customListDao: CustomListDao
 ) : ViewModel() {
+    private val providerKey = xtreamRepository.currentProviderKey.ifBlank { "local" }
+    private val profileId = "default"
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
 
     private val _results = MutableStateFlow(SearchResults())
     val results: StateFlow<SearchResults> = _results.asStateFlow()
+
+    // S-023: In-memory recent searches (last 10, cleared on app restart — no DataStore overhead)
+    private val _recentSearches = MutableStateFlow<List<String>>(emptyList())
+    val recentSearches: StateFlow<List<String>> = _recentSearches.asStateFlow()
+
+    val favorites: StateFlow<Set<String>> = favoriteDao.getAllFavorites()
+        .map { rows -> rows.mapTo(mutableSetOf()) { "${it.streamType}:${it.streamId}" } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
+    private val _favoriteMessage = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val favoriteMessage = _favoriteMessage.asSharedFlow()
+
+    val customLists = customListDao.observeLists(providerKey, profileId)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    fun toggleFavorite(streamId: Int, streamType: String, title: String) {
+        viewModelScope.launch {
+            runCatching { favoriteDao.toggle(streamId, streamType) }
+                .onSuccess { added ->
+                    _favoriteMessage.emit(if (added) "$title added to Favorites" else "$title removed from Favorites")
+                }
+                .onFailure { _favoriteMessage.emit("Could not update Favorites") }
+        }
+    }
+
+    fun addToCustomList(listId: String, streamId: Int, streamType: String, title: String, artwork: String?) {
+        viewModelScope.launch {
+            runCatching {
+                customListDao.addItem(CustomListItemEntity(
+                    listId = listId, contentType = streamType, contentId = streamId.toString(),
+                    providerKey = providerKey, profileId = profileId,
+                    fallbackTitle = title, fallbackArtworkUrl = artwork
+                ))
+            }.onSuccess { inserted ->
+                _favoriteMessage.emit(if (inserted >= 0) "$title added to list" else "$title is already in that list")
+            }.onFailure { _favoriteMessage.emit("Could not add item to list") }
+        }
+    }
 
     // All content loaded once for instant search
     private var allChannels: List<XtreamChannel> = emptyList()
@@ -46,7 +91,7 @@ class SearchViewModel @Inject constructor(
     init {
         @OptIn(FlowPreview::class)
         _query
-            .debounce(300)
+            .debounce(500) // 500 ms prevents DB/memory spam on every keystroke (was 300)
             .onEach { q -> performSearch(q.trim()) }
             .launchIn(viewModelScope)
     }
@@ -85,6 +130,13 @@ class SearchViewModel @Inject constructor(
             series   = allSeries.filter { it.name.lowercase().contains(q) }.take(50),
             isLoading = false
         )
+        // S-023: Save to recent searches list (keep last 10 unique, most recent first)
+        if (query.length >= 2) {
+            val current = _recentSearches.value.toMutableList()
+            current.remove(query)
+            current.add(0, query)
+            _recentSearches.value = current.take(10)
+        }
     }
 
     /** Use full channel list for zapping (same as live TV + home rails). */
@@ -103,5 +155,26 @@ class SearchViewModel @Inject constructor(
             if (route != null) onRoute(route)
             else onFailure?.invoke()
         }
+    }
+
+    /**
+     * Set a pending series on the repository so that when SeriesScreen
+     * loads (or is already loaded), it auto-opens the detail popup for this series.
+     * Called just before navigating to Screen.Series from search results.
+     */
+    fun prepareMovieDetail(movie: XtreamMovie) {
+        xtreamRepository.pendingOpenMovie = movie
+        xtreamRepository.rememberMovies(listOf(movie))
+    }
+
+    fun setAutoOpenSeries(series: XtreamSeries) {
+        xtreamRepository.pendingOpenSeriesId = series.seriesId
+        xtreamRepository.pendingOpenSeries = series
+        xtreamRepository.rememberSeries(listOf(series))
+    }
+
+    fun setAutoOpenSeries(seriesId: Int) {
+        xtreamRepository.pendingOpenSeriesId = seriesId
+        xtreamRepository.pendingOpenSeries = xtreamRepository.getRememberedSeries(seriesId)
     }
 }

@@ -1,29 +1,24 @@
 package com.dylandos.iptv.ultimate.player
 
+import android.graphics.PixelFormat
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import timber.log.Timber
 
 /**
- * MpvSurface — A Composable that hosts the MPV rendering surface.
+ * MpvSurface — hosts the MPV rendering surface for Android / Firestick.
  *
- * This wraps an Android [SurfaceView] and manages the lifecycle of
- * attaching/detaching the MPV renderer to the surface.
- *
- * Usage:
- * ```kotlin
- * MpvSurface(
- *     mpvWrapper = mpvPlayerWrapper,
- *     modifier = Modifier.fillMaxSize()
- * )
- * ```
- *
- * IMPORTANT: The SurfaceView must be created and the surface must be valid
- * before MPV can render to it. We handle this via [SurfaceHolder.Callback].
- * The surface is automatically detached when the Composable leaves composition.
+ * Firestick note: [SurfaceHolder.Callback.surfaceCreated] often reports 0×0; we
+ * push a real size from [surfaceChanged]. Also keep the SurfaceView non-focusable
+ * so D-pad reaches the Compose player HUD.
  */
 @Composable
 fun MpvSurface(
@@ -31,10 +26,8 @@ fun MpvSurface(
     modifier: Modifier = Modifier,
     onSurfaceReady: () -> Unit = {},
 ) {
-    // Track surface availability for consumers who need to know
     var surfaceReady by remember { mutableStateOf(false) }
 
-    // Detach MPV from the surface when this Composable leaves the composition tree
     DisposableEffect(Unit) {
         onDispose {
             mpvWrapper.detachSurface()
@@ -44,6 +37,15 @@ fun MpvSurface(
     AndroidView(
         factory = { context ->
             SurfaceView(context).apply {
+                isFocusable = false
+                isFocusableInTouchMode = false
+                keepScreenOn = true
+                // Prefer opaque RGB so Fire OS MediaCodec can composite into this surface.
+                holder.setFormat(PixelFormat.RGBX_8888)
+                // Stay under Compose overlays (controls) — not on top.
+                setZOrderOnTop(false)
+                setZOrderMediaOverlay(false)
+
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         Timber.d("MPV surface created")
@@ -58,8 +60,12 @@ fun MpvSurface(
                         width: Int,
                         height: Int
                     ) {
-                        // MPV handles resize internally once the surface is attached.
                         Timber.d("MPV surface changed: ${width}x${height}")
+                        mpvWrapper.updateSurfaceSize(width, height)
+                        // Re-attach if we previously attached at 0×0 before layout settled.
+                        if (width > 0 && height > 0) {
+                            mpvWrapper.attachSurface(this@apply)
+                        }
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -68,6 +74,11 @@ fun MpvSurface(
                         surfaceReady = false
                     }
                 })
+            }
+        },
+        update = { view ->
+            if (view.width > 0 && view.height > 0) {
+                mpvWrapper.updateSurfaceSize(view.width, view.height)
             }
         },
         modifier = modifier,

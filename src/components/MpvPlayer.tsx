@@ -114,6 +114,7 @@ export const MpvPlayer: React.FC<MpvPlayerProps> = ({
   const [showStats, setShowStats]       = useState(false);
 
   const osdTimerRef  = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const zapDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // ─── Signal the main process to sync the video canvas window ──────────────
@@ -153,14 +154,31 @@ export const MpvPlayer: React.FC<MpvPlayerProps> = ({
     };
   }, []);
 
-  // ─── Load stream when URL changes ─────────────────────────────────────────
+  // ─── Load stream when URL changes (debounced zap for live) ────────────────
   useEffect(() => {
     if (!streamUrl) return;
-    if (streamType === 'live') {
-      actions.loadLiveStream(streamUrl);
-    } else {
-      actions.loadVodStream(streamUrl, startPosition);
+
+    if (zapDebounceRef.current) {
+      clearTimeout(zapDebounceRef.current);
+      zapDebounceRef.current = null;
     }
+
+    const delayMs = streamType === 'live' ? 180 : 0;
+    zapDebounceRef.current = setTimeout(() => {
+      zapDebounceRef.current = null;
+      if (streamType === 'live') {
+        actions.loadLiveStream(streamUrl);
+      } else {
+        actions.loadVodStream(streamUrl, startPosition);
+      }
+    }, delayMs);
+
+    return () => {
+      if (zapDebounceRef.current) {
+        clearTimeout(zapDebounceRef.current);
+        zapDebounceRef.current = null;
+      }
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [streamUrl, streamType]);
 

@@ -86,6 +86,12 @@
 -keep interface org.videolan.libvlc.** { *; }
 -dontwarn org.videolan.libvlc.**
 
+# ── Keep MPV JNI bindings (libmpv / libplayer) ──────────────────────────────
+-keep class is.xyz.mpv.** { *; }
+-keepclassmembers class is.xyz.mpv.MPVLib { *; }
+-keep class is.xyz.mpv.MPVLib$* { *; }
+-dontwarn is.xyz.mpv.**
+
 # ── Keep Coil 2.x Image Loader ─────────────────────────────────────────────
 # Coil uses ServiceLoader to discover Fetcher, Decoder, and Mapper factories
 # at runtime. R8 shrinking removes/renames these classes, causing 100% image

@@ -2,10 +2,14 @@ package com.dylandos.iptv.ultimate.ui.screens.player
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.dylandos.iptv.ultimate.data.db.dao.EpgProgramDao
 import com.dylandos.iptv.ultimate.data.db.dao.VodResumeDao
 import com.dylandos.iptv.ultimate.data.db.dao.WatchHistoryDao
+import com.dylandos.iptv.ultimate.data.db.entity.EpgProgramEntity
 import com.dylandos.iptv.ultimate.data.db.entity.VodResumeEntity
 import com.dylandos.iptv.ultimate.data.db.entity.WatchHistoryEntity
+import com.dylandos.iptv.ultimate.data.model.XtreamEpgProgram
+import com.dylandos.iptv.ultimate.data.network.EpgChannelMatcher
 import com.dylandos.iptv.ultimate.data.network.XtreamRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
@@ -26,7 +30,9 @@ import javax.inject.Inject
 class PlayerViewModel @Inject constructor(
     private val xtreamRepository: XtreamRepository,
     private val watchHistoryDao: WatchHistoryDao,
-    private val vodResumeDao: VodResumeDao
+    private val vodResumeDao: VodResumeDao,
+    private val epgProgramDao: EpgProgramDao,
+    val mpvWrapper: com.dylandos.iptv.ultimate.player.MpvPlayerWrapper,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlayerUiState())
@@ -41,7 +47,9 @@ class PlayerViewModel @Inject constructor(
     // Live zapping: debounce + coalesce many ups/downs so LibVLC is not torn down faster than it can init
     private var zapJob: Job? = null
     private var zapAccum: Int = 0
-    private val zapDebounceMs = 360L
+    private val zapDebounceMs = 220L
+    private var lastChannelStreamId: Int? = null
+    private var numberJumpJob: Job? = null
 
     /**
      * @param streamId  String — live/VOD use numeric IDs; series episodes can be non-numeric (#6 fix)
@@ -52,6 +60,7 @@ class PlayerViewModel @Inject constructor(
             _uiState.value = _uiState.value.copy(isLoading = true, error = null)
 
             try {
+                val parsedTimeshift = if (streamType == "timeshift") parseTimeshiftToken(streamId) else null
                 val streamUrl = when (streamType) {
                     "live"   -> xtreamRepository.getLiveStreamUrl(
                                     streamId.toIntOrNull() ?: 0,
@@ -66,6 +75,22 @@ class PlayerViewModel @Inject constructor(
                                     streamId,
                                     extension.ifEmpty { "mp4" }
                                 )
+                    "timeshift" -> {
+                        val token = parsedTimeshift
+                        if (token == null) {
+                            _uiState.value = _uiState.value.copy(
+                                error = "Invalid time-shift token.",
+                                isLoading = false
+                            )
+                            return@launch
+                        }
+                        xtreamRepository.getTimeshiftStreamUrl(
+                            streamId = token.channelId,
+                            startTimestampSec = token.startTimestampSec,
+                            durationMinutes = token.durationMinutes,
+                            extension = extension.ifEmpty { "ts" }
+                        )
+                    }
                     // DVR: streamId IS the file URI (content:// or absolute path) — use directly
                     "dvr"    -> streamId
                     else -> {
@@ -80,6 +105,9 @@ class PlayerViewModel @Inject constructor(
                 // Resolve a human-readable title and icon from the channel/VOD list when possible
                 val channel = xtreamRepository.liveChannelList
                                   .find { it.streamId == (streamId.toIntOrNull() ?: 0) }
+                val timeshiftChannel = parsedTimeshift?.let { token ->
+                    xtreamRepository.liveChannelList.find { it.streamId == token.channelId }
+                }
                 val streamTitle = when (streamType) {
                     "live" -> channel?.name ?: "Channel $streamId"
                     "vod" -> {
@@ -96,16 +124,40 @@ class PlayerViewModel @Inject constructor(
                         xtreamRepository.pendingStreamTitle = null
                         t
                     }
+                    "timeshift" -> {
+                        val t = xtreamRepository.pendingStreamTitle
+                            ?: timeshiftChannel?.name
+                            ?: "Time Shift"
+                        xtreamRepository.pendingStreamTitle = null
+                        t
+                    }
                     "dvr"    -> "DVR Recording"
                     else     -> "Stream $streamId"
                 }
-                val streamIconUrl = if (streamType == "live") channel?.streamIcon ?: "" else ""
+                val streamIconUrl = when (streamType) {
+                    "live" -> channel?.streamIcon ?: ""
+                    "timeshift" -> timeshiftChannel?.streamIcon ?: ""
+                    else -> ""
+                }
 
                 // For series: store context so PlayerScreen can auto-save position
                 if (streamType == "series") {
-                    seriesContext = null  // will be populated via setSeriesContext()
                     vodContext = null
                     watchSaveJob?.cancel()
+                    seriesContext = null
+                    xtreamRepository.pendingSeriesPlaybackContext
+                        ?.takeIf { it.episodeId == streamId }
+                        ?.let { ctx ->
+                            setSeriesContext(
+                                episodeId = ctx.episodeId,
+                                seriesId = ctx.seriesId,
+                                seriesName = ctx.seriesName,
+                                seasonNumber = ctx.seasonNumber,
+                                episodeNumber = ctx.episodeNumber,
+                                episodeTitle = ctx.episodeTitle
+                            )
+                        }
+                    xtreamRepository.pendingSeriesPlaybackContext = null
                 } else if (streamType == "vod") {
                     seriesContext = null
                     watchSaveJob?.cancel()
@@ -132,13 +184,20 @@ class PlayerViewModel @Inject constructor(
                     streamUrl = streamUrl,
                     streamTitle = streamTitle,
                     streamIconUrl = streamIconUrl,
+                    currentLiveStreamId = if (streamType == "live") streamId.toIntOrNull() else null,
+                    isCatchupPlayback = streamType == "timeshift",
                     isLoading = false
                 )
                 if (streamType == "live") {
                     val sid = streamId.toIntOrNull() ?: 0
                     if (sid > 0) refreshLiveEpg(sid)
                 } else {
-                    _uiState.value = _uiState.value.copy(liveEpgTitle = null, liveEpgTime = null)
+                    _uiState.value = _uiState.value.copy(
+                        liveEpgTitle = null,
+                        liveEpgTime = null,
+                        upcomingPrograms = emptyList(),
+                        neighborPeek = emptyList()
+                    )
                 }
             } catch (e: Exception) {
                 Timber.e(e, "Failed to load stream")
@@ -166,43 +225,267 @@ class PlayerViewModel @Inject constructor(
             val delta = zapAccum
             zapAccum = 0
             if (delta == 0) return@launch
+            val prevId = _uiState.value.currentLiveStreamId
+                ?: channels.getOrNull(xtreamRepository.liveChannelIndex)?.streamId
             val newIdx = ((xtreamRepository.liveChannelIndex + delta) % n + n) % n
             xtreamRepository.liveChannelIndex = newIdx
             val channel = channels[newIdx]
-            val url = xtreamRepository.getLiveStreamUrl(channel.streamId, "ts")
-            _uiState.value = _uiState.value.copy(
-                streamUrl = url,
-                streamTitle = channel.name,
-                streamIconUrl = channel.streamIcon ?: "",
-                isLoading = false,
-                error = null
-            )
-            refreshLiveEpg(channel.streamId)
+            if (prevId != null && prevId != channel.streamId) {
+                lastChannelStreamId = prevId
+            }
+            applyLiveChannel(channel)
         }
         return true
     }
 
+    /** Firestick muscle memory: jump back to the previous live channel. */
+    fun zapLastChannel(): Boolean {
+        val targetId = lastChannelStreamId ?: return false
+        val channels = xtreamRepository.liveChannelList
+        val idx = channels.indexOfFirst { it.streamId == targetId }
+        if (idx < 0) return false
+        val prevId = _uiState.value.currentLiveStreamId
+            ?: channels.getOrNull(xtreamRepository.liveChannelIndex)?.streamId
+        xtreamRepository.liveChannelIndex = idx
+        if (prevId != null && prevId != targetId) lastChannelStreamId = prevId
+        applyLiveChannel(channels[idx])
+        return true
+    }
+
+    /** Remote number-pad channel zap while watching live. */
+    fun onNumberKeyPressed(digit: Char) {
+        if (_uiState.value.currentLiveStreamId == null && xtreamRepository.liveChannelList.isEmpty()) return
+        val newInput = (_uiState.value.channelNumberInput + digit).takeLast(4)
+        _uiState.value = _uiState.value.copy(
+            channelNumberInput = newInput,
+            showChannelJumpOverlay = true
+        )
+        numberJumpJob?.cancel()
+        numberJumpJob = viewModelScope.launch {
+            delay(1_400)
+            jumpToChannelNumber(newInput.toIntOrNull() ?: return@launch)
+            _uiState.value = _uiState.value.copy(
+                channelNumberInput = "",
+                showChannelJumpOverlay = false
+            )
+        }
+    }
+
+    private fun jumpToChannelNumber(num: Int) {
+        val channels = xtreamRepository.liveChannelList
+        if (channels.isEmpty()) return
+        var targetIdx = channels.indexOfFirst { it.num == num }
+        if (targetIdx < 0) {
+            targetIdx = channels.indexOfFirst { it.streamId == num }
+        }
+        if (targetIdx < 0) {
+            val closest = channels.minByOrNull { kotlin.math.abs(it.num - num) } ?: return
+            targetIdx = channels.indexOf(closest)
+        }
+        if (targetIdx < 0) return
+        val prevId = _uiState.value.currentLiveStreamId
+            ?: channels.getOrNull(xtreamRepository.liveChannelIndex)?.streamId
+        val channel = channels[targetIdx]
+        if (prevId != null && prevId != channel.streamId) lastChannelStreamId = prevId
+        xtreamRepository.liveChannelIndex = targetIdx
+        applyLiveChannel(channel)
+    }
+
+    private fun applyLiveChannel(channel: com.dylandos.iptv.ultimate.data.model.XtreamChannel) {
+        val url = xtreamRepository.getLiveStreamUrl(channel.streamId, "ts")
+        _uiState.value = _uiState.value.copy(
+            streamUrl = url,
+            streamTitle = channel.name,
+            streamIconUrl = channel.streamIcon ?: "",
+            currentLiveStreamId = channel.streamId,
+            isCatchupPlayback = false,
+            neighborPeek = emptyList(),
+            isLoading = false,
+            error = null,
+            channelNumberInput = "",
+            showChannelJumpOverlay = false
+        )
+        refreshLiveEpg(channel.streamId)
+    }
+
     private fun refreshLiveEpg(streamId: Int) {
         viewModelScope.launch {
-            val epg = runCatching {
+            val shortEpg = runCatching {
                 xtreamRepository.getShortEpg(streamId, 4).getOrNull()
             }.getOrNull()
-            val now = epg?.firstOrNull { it.nowPlaying == 1 } ?: epg?.firstOrNull()
+            // When the provider's short-EPG API is empty/sparse, fall back to the locally
+            // cached XMLTV guide in Room, matched with the same fuzzy logic as the Guide
+            // (Module 3.1). Keeps the premium Zap OSD populated on sloppy providers.
+            val epgRaw = if (!shortEpg.isNullOrEmpty()) shortEpg else roomEpgFallback(streamId)
+            val epg = epgRaw?.let { xtreamRepository.alignEpgListing(it) }
+            val nowSec = System.currentTimeMillis() / 1000L
+            val now = epg?.firstOrNull { it.nowPlaying == 1 }
+                ?: epg?.firstOrNull { nowSec in it.startTimestamp until it.stopTimestamp }
+                ?: epg?.minByOrNull {
+                    kotlin.math.abs((it.startTimestamp + it.stopTimestamp) / 2L - nowSec)
+                }
             if (now == null) {
                 _uiState.value = _uiState.value.copy(
                     liveEpgTitle = null,
-                    liveEpgTime = null
+                    liveEpgTime = null,
+                    liveEpgStartTimestampSec = 0L,
+                    liveEpgStopTimestampSec = 0L,
+                    canRestartCurrentProgram = false,
+                    neighborPeek = buildNeighborPeek(streamId, null)
                 )
                 return@launch
             }
-            val time = withContext(Dispatchers.Default) {
+            val time = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 formatEpgWindow(now.startTimestamp, now.stopTimestamp)
             }
+
+            // Extract the next 3 programs
+            val nowIdx = epg?.indexOf(now) ?: -1
+            val upcoming = if (epg != null && nowIdx >= 0 && nowIdx + 1 < epg.size) {
+                epg.subList(nowIdx + 1, epg.size).take(3)
+            } else {
+                emptyList()
+            }
+
             _uiState.value = _uiState.value.copy(
                 liveEpgTitle = now.title,
-                liveEpgTime = time
+                liveEpgTime = time,
+                liveEpgProgress = calculateEpgProgress(now.startTimestamp, now.stopTimestamp),
+                liveEpgStartTimestampSec = now.startTimestamp,
+                liveEpgStopTimestampSec = now.stopTimestamp,
+                canRestartCurrentProgram = xtreamRepository.liveChannelList
+                    .firstOrNull { it.streamId == streamId }
+                    ?.tvArchive == 1,
+                upcomingPrograms = upcoming,
+                neighborPeek = buildNeighborPeek(streamId, now.title)
             )
         }
+    }
+
+    private suspend fun buildNeighborPeek(
+        streamId: Int,
+        currentProgramTitle: String?
+    ): List<LiveNeighborPeek> = withContext(Dispatchers.IO) {
+        val channels = xtreamRepository.liveChannelList
+        val currentIndex = channels.indexOfFirst { it.streamId == streamId }
+        if (currentIndex < 0 || channels.isEmpty()) return@withContext emptyList()
+        (-2..2).mapNotNull { offset ->
+            val index = currentIndex + offset
+            val channel = channels.getOrNull(index) ?: return@mapNotNull null
+            val programTitle = if (offset == 0) {
+                currentProgramTitle
+            } else {
+                runCatching {
+                    xtreamRepository.getShortEpg(channel.streamId, 1)
+                        .getOrNull()
+                        ?.firstOrNull()
+                        ?.title
+                }.getOrNull()
+            }
+            LiveNeighborPeek(
+                streamId = channel.streamId,
+                channelName = channel.name,
+                streamIconUrl = channel.streamIcon.orEmpty(),
+                programTitle = programTitle,
+                positionLabel = when (offset) {
+                    -2 -> "-2"
+                    -1 -> "Prev"
+                    0 -> "Now"
+                    1 -> "Next"
+                    else -> "+2"
+                },
+                isCurrent = offset == 0
+            )
+        }
+    }
+
+    /**
+     * Build now+next EPG for the Zap OSD from the locally cached XMLTV guide (Room).
+     * Used when the Xtream short-EPG API returns nothing. Resolves the channel's
+     * epg_channel_id (and, failing that, its display name) against stored programs
+     * using the shared [EpgChannelMatcher] sanitised + Levenshtein passes.
+     */
+    private suspend fun roomEpgFallback(streamId: Int): List<XtreamEpgProgram> {
+        val channel = xtreamRepository.liveChannelList.firstOrNull { it.streamId == streamId }
+        val now = System.currentTimeMillis()
+        val windowStart = now - 6 * 3_600_000L
+        val windowEnd = now + 24 * 3_600_000L
+
+        suspend fun query(channelId: String): List<EpgProgramEntity> =
+            runCatching { epgProgramDao.getProgramsForWindow(channelId, windowStart, windowEnd) }
+                .getOrDefault(emptyList())
+
+        // Pass 1: exact epg_channel_id.
+        var rows = channel?.epgChannelId?.takeIf { it.isNotBlank() }?.let { query(it) } ?: emptyList()
+
+        // Pass 2: sanitised + fuzzy name match against the stored channel ids.
+        if (rows.isEmpty()) {
+            val distinctIds = runCatching { epgProgramDao.getDistinctChannelIds() }.getOrDefault(emptyList())
+            if (distinctIds.isNotEmpty()) {
+                val index = EpgChannelMatcher.SanitizedIndex(distinctIds)
+                val matchId = channel?.epgChannelId?.takeIf { it.isNotBlank() }
+                    ?.let { index.exact(it) ?: index.closest(it) }
+                    ?: channel?.name?.let { index.exact(it) ?: index.closest(it) }
+                if (matchId != null) rows = query(matchId)
+            }
+        }
+        if (rows.isEmpty()) return emptyList()
+
+        val nowSec = now / 1000L
+        return rows.sortedBy { it.startTime }.map { entity ->
+            val startSec = entity.startTime / 1000L
+            val stopSec = entity.endTime / 1000L
+            XtreamEpgProgram(
+                id = entity.id.toString(),
+                epgId = entity.channelId,
+                title = entity.title,
+                lang = null,
+                start = "",
+                end = "",
+                description = entity.description,
+                channelId = entity.channelId,
+                startTimestamp = startSec,
+                stopTimestamp = stopSec,
+                nowPlaying = if (nowSec in startSec until stopSec) 1 else 0,
+                hasArchive = 0
+            )
+        }
+    }
+
+    fun restartCurrentProgram(resumeAtCurrentPosition: Boolean = false): Boolean {
+        val state = _uiState.value
+        val channelId = state.currentLiveStreamId ?: return false
+        val startSec = state.liveEpgStartTimestampSec
+        val stopSec = state.liveEpgStopTimestampSec
+        if (!state.canRestartCurrentProgram || startSec <= 0L || stopSec <= startSec) return false
+
+        val durationMinutes = (((stopSec - startSec) + 59L) / 60L).toInt().coerceAtLeast(1)
+        _uiState.value = state.copy(
+            streamUrl = xtreamRepository.getTimeshiftStreamUrl(
+                streamId = channelId,
+                startTimestampSec = startSec,
+                durationMinutes = durationMinutes,
+                extension = "ts"
+            ),
+            streamTitle = listOfNotNull(state.streamTitle, state.liveEpgTitle)
+                .filter { it.isNotBlank() }
+                .joinToString(" - "),
+            isCatchupPlayback = true,
+            catchupResumePositionMs = if (resumeAtCurrentPosition) {
+                ((System.currentTimeMillis() / 1000L - startSec).coerceAtLeast(0L) * 1000L)
+            } else {
+                0L
+            },
+            error = null
+        )
+        return true
+    }
+
+    private fun calculateEpgProgress(startMs: Long, endMs: Long): Float {
+        val now = System.currentTimeMillis() / 1000L
+        if (now < startMs || endMs <= startMs) return 0f
+        if (now > endMs) return 1f
+        return (now - startMs).toFloat() / (endMs - startMs).toFloat()
     }
 
     /**
@@ -344,10 +627,15 @@ class PlayerViewModel @Inject constructor(
 private fun formatEpgWindow(startMs: Long, endMs: Long): String {
     if (startMs <= 0L || endMs <= 0L) return ""
     return try {
-        val fmt = java.text.SimpleDateFormat("EEE h:mm a", java.util.Locale.getDefault())
+        val fmt = java.text.SimpleDateFormat("EEE h:mm a", java.util.Locale.getDefault()).apply {
+            timeZone = java.util.TimeZone.getDefault()
+        }
+        val endFmt = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).apply {
+            timeZone = java.util.TimeZone.getDefault()
+        }
         val t0 = java.util.Date(startMs * 1000L)
         val t1 = java.util.Date(endMs * 1000L)
-        "${fmt.format(t0)} · ${java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(t1)}"
+        "${fmt.format(t0)} · ${endFmt.format(t1)}"
     } catch (_: Exception) { "" }
 }
 
@@ -365,6 +653,22 @@ private data class VodContext(
     val title: String
 )
 
+private data class TimeShiftToken(
+    val channelId: Int,
+    val startTimestampSec: Long,
+    val durationMinutes: Int
+)
+
+private fun parseTimeshiftToken(token: String): TimeShiftToken? {
+    val parts = token.split('_')
+    if (parts.size != 3) return null
+    val channelId = parts[0].toIntOrNull() ?: return null
+    val startSec = parts[1].toLongOrNull() ?: return null
+    val durationMin = parts[2].toIntOrNull() ?: return null
+    if (channelId <= 0 || durationMin <= 0) return null
+    return TimeShiftToken(channelId = channelId, startTimestampSec = startSec, durationMinutes = durationMin)
+}
+
 data class PlayerUiState(
     val streamUrl: String = "",
     val streamTitle: String = "",
@@ -372,10 +676,31 @@ data class PlayerUiState(
     /** Current / next program from short EPG for live zapping overlay. */
     val liveEpgTitle: String? = null,
     val liveEpgTime: String? = null,
+    val liveEpgProgress: Float = 0f,
+    val liveEpgStartTimestampSec: Long = 0L,
+    val liveEpgStopTimestampSec: Long = 0L,
+    val canRestartCurrentProgram: Boolean = false,
+    val currentLiveStreamId: Int? = null,
+    val isCatchupPlayback: Boolean = false,
+    val catchupResumePositionMs: Long = 0L,
+    val upcomingPrograms: List<com.dylandos.iptv.ultimate.data.model.XtreamEpgProgram> = emptyList(),
+    val neighborPeek: List<LiveNeighborPeek> = emptyList(),
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     /** For VOD: saved resume position to seek to after playback starts (0 = no resume). */
     val resumePositionMs: Long = 0L,
     val isLoading: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    /** Digits typed on the remote while in the player (live channel jump). */
+    val channelNumberInput: String = "",
+    val showChannelJumpOverlay: Boolean = false
+)
+
+data class LiveNeighborPeek(
+    val streamId: Int,
+    val channelName: String,
+    val streamIconUrl: String,
+    val programTitle: String?,
+    val positionLabel: String,
+    val isCurrent: Boolean
 )

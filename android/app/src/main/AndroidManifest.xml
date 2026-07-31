@@ -1,10 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
-
-    <!-- mpv-android declares minSdk 21 but some ABIs may vary — override is safe
-         because the app guards MPV usage at runtime on older devices. -->
-    <uses-sdk tools:overrideLibrary="is.xyz.mpv" />
+    xmlns:tools="http://schemas.android.com/tools"
+    android:installLocation="preferExternal">
 
     <!-- ══════════════════════════════════════════════════════════════════
          DYLANDOS IPTV ULTIMATE - AndroidManifest
@@ -48,6 +45,9 @@
     <uses-feature
         android:name="android.hardware.type.television"
         android:required="false" />
+    <uses-feature
+        android:name="android.hardware.wifi"
+        android:required="false" />
 
     <!-- USB Host (OTG) — required for USB storage detection on FireOS -->
     <uses-feature
@@ -85,14 +85,6 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <!-- Player Activity -->
-        <activity
-            android:name=".ui.player.PlayerActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
-            android:screenOrientation="landscape"
-            android:supportsPictureInPicture="true"
-            android:theme="@style/Theme.DylandosIPTV.Fullscreen" />
 
         <!-- Recording Service -->
         <service

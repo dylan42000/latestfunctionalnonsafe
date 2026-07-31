@@ -52,7 +52,7 @@ fun GlassCard(
     // Border colour: animates from dim glass border → full cyan on focus
     val borderColor by animateColorAsState(
         targetValue = if (isFocused) focusBorderColor else DylandosPalette.GlassBorder,
-        animationSpec = spring(dampingRatio = 0.7f),
+        animationSpec = androidx.compose.animation.core.tween(150),
         label = "glassBorder",
     )
 

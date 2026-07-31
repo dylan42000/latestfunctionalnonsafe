@@ -15,6 +15,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  ListPlus,
+  LayoutGrid,
 } from 'lucide-react';
 import { AppPage } from '../types/settings';
 import { XtreamProfile } from '../types/xtream';
@@ -40,8 +42,10 @@ const NAV_ITEMS: NavItem[] = [
   { page: 'guide', icon: <Calendar size={18} />, label: 'Guide' },
   { page: 'movies', icon: <Film size={18} />, label: 'Movies' },
   { page: 'series', icon: <Clapperboard size={18} />, label: 'Series' },
+  { page: 'multiview', icon: <LayoutGrid size={18} />, label: 'Multi-View' },
   { page: 'dvr', icon: <Radio size={18} />, label: 'DVR' },
   { page: 'downloads', icon: <Download size={18} />, label: 'Downloads' },
+  { page: 'lists', icon: <ListPlus size={18} />, label: 'Collections' },
   { page: 'search', icon: <Search size={18} />, label: 'Search' },
   { page: 'favorites', icon: <Heart size={18} />, label: 'Favorites' },
 ];

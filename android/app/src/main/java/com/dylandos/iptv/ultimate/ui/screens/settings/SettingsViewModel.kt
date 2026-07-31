@@ -11,6 +11,8 @@ import com.dylandos.iptv.ultimate.data.model.SavedAccount
 import com.dylandos.iptv.ultimate.data.model.XtreamCategory
 import com.dylandos.iptv.ultimate.data.model.XtreamProfile
 import com.dylandos.iptv.ultimate.data.network.XtreamRepository
+import com.dylandos.iptv.ultimate.data.network.CategoryContentType
+import com.dylandos.iptv.ultimate.data.network.EpgSourceDefaults
 import com.dylandos.iptv.ultimate.data.util.sortCategories
 import com.dylandos.iptv.ultimate.ui.screens.login.LoginViewModel
 import com.dylandos.iptv.ultimate.ui.theme.AppTheme
@@ -67,6 +69,8 @@ data class SettingsUiState(
     val epgTimeFormat: String = "24h",          // "12h" or "24h"
     val epgShowDescriptions: Boolean = true,
     val epgCompactMode: Boolean = false,
+    val epgThirdPartyEnabled: Boolean = true,
+    val epgThirdPartyUrl: String = EpgSourceDefaults.DEFAULT_URL_BLOCK,
 
     // Appearance
     val appTheme: AppTheme = AppTheme.NEON_PARADISE,
@@ -94,8 +98,8 @@ data class SettingsUiState(
     val imageCacheMb: Int = 128,
     val epgCacheDurationHours: Int = 24,
     // Performance — Live TV
-    val liveNetworkCacheMs: Int = 3000,     // VLC --network-caching for live
-    val liveAudioBufferMs: Int = 500,       // VLC --audio-desync compensation
+    val liveNetworkCacheMs: Int = 800,      // VLC --network-caching for live
+    val liveAudioBufferMs: Int = 250,       // VLC --audio-desync compensation
     val liveClockJitter: Boolean = true,    // force clock-jitter=0 for live (smoother sync)
     // Performance — VOD
     val vodNetworkCacheMs: Int = 2000,      // VLC --network-caching for VOD
@@ -117,11 +121,13 @@ data class SettingsUiState(
     val dvrDefaultQuality: String = "Original",    // "Original" | "720p" | "480p"
     /** SAF/OTG tree URI string — shared with DvrViewModel via the same DataStore key. */
     val dvrStoragePath: String? = null,
+    /** Enables provider catch-up plus LibVLC/Media3 local live pause and rewind buffering. */
+    val timeshiftEnabled: Boolean = false,
 
     // ── Guide Display Settings ─────────────────────────────────────────────────
     val guideHoursToShow: Int = 4,         // 2, 4, 6, 8 hours visible in guide window
     val guideRowHeightMode: String = "Normal", // "Compact" (48dp) | "Normal" (64dp) | "Large" (80dp)
-    val guideEpgPreloadRows: Int = 30,     // how many rows to pre-load EPG for on category switch
+    val guideEpgPreloadRows: Int = 80,     // how many rows to pre-load EPG for on category switch
     val guideShowChannelNumbers: Boolean = true,  // show ch# in guide left column
     val guideAutoScrollToNow: Boolean = true,      // auto-scroll to current time on open
 
@@ -140,20 +146,26 @@ data class SettingsUiState(
     // ── Parental Controls ─────────────────────────────────────────────────────
     val parentalEnabled: Boolean = false,
     val parentalPin: String = "",            // SHA-256 hashed; empty = not set
+    val lockedLiveCategories: Set<String> = emptySet(),
+    val lockedMovieCategories: Set<String> = emptySet(),
+    val lockedSeriesCategories: Set<String> = emptySet(),
+    /** Scopes custom lists / per-user prefs (Kids, Default, etc.). */
+    val activeProfileId: String = "default",
+    val profileIds: List<String> = listOf("default"),
 
     // ── LibVLC Engine Settings ─────────────────────────────────────────────────
     /** Audio output module: android_audiotrack (recommended for FireTV), opensles, auto */
     val vlcAudioOutput: String = "android_audiotrack",
     /** Audio resampler: soxr = best quality, speex = fast, ugly = minimal CPU */
-    val vlcAudioResampler: String = "soxr",
+    val vlcAudioResampler: String = "ugly",
     /** Android display chroma format: RV32 = widest compat, RV16 = low mem, RGBA, auto */
-    val vlcChromaFormat: String = "RV32",
+    val vlcChromaFormat: String = "RV16",
     /** Subtitle text encoding: auto, UTF-8, ISO-8859-1, windows-1252, KOI8-R, CP850 */
     val vlcSubtitleEncoding: String = "auto",
     /** Drop frames arriving late — reduces stuttering on slow networks (live) */
-    val vlcDropLateFrames: Boolean = false,
+    val vlcDropLateFrames: Boolean = true,
     /** Skip frames to keep sync — aggressive; may cause visual artefacts */
-    val vlcSkipFrames: Boolean = false,
+    val vlcSkipFrames: Boolean = true,
     /** Enable hardware (GPU) subtitle rendering — needs driver support */
     val vlcHwSubtitles: Boolean = false,
     /** Clock jitter threshold in ms (0 = off; recommended 0 for IPTV live) */
@@ -162,6 +174,7 @@ data class SettingsUiState(
     val vlcNetworkMtu: Int = 0,
     /** Enable LibVLC verbose debug logging in logcat */
     val vlcVerboseLog: Boolean = false,
+
 
     // ── Player Experience Customization ───────────────────────────────────────
     /** Seek skip interval in seconds for Rewind/FastForward buttons (5/10/15/30/60) */
@@ -229,6 +242,9 @@ class SettingsViewModel @Inject constructor(
         val KEY_EPG_TIME_FORMAT      = stringPreferencesKey("epg_time_format")
         val KEY_EPG_DESCRIPTIONS     = booleanPreferencesKey("epg_show_descriptions")
         val KEY_EPG_COMPACT          = booleanPreferencesKey("epg_compact_mode")
+        val KEY_EPG_THIRD_PARTY_ENABLED = booleanPreferencesKey("epg_third_party_enabled")
+        val KEY_EPG_THIRD_PARTY_URL  = stringPreferencesKey("epg_third_party_url")
+        val DEFAULT_THIRD_PARTY_EPG_URL: String = EpgSourceDefaults.DEFAULT_URL_BLOCK
         // Appearance
         val KEY_APP_THEME            = stringPreferencesKey("app_theme")
         val KEY_ACCENT_COLOR         = stringPreferencesKey("accent_color_hex")
@@ -274,6 +290,7 @@ class SettingsViewModel @Inject constructor(
         val KEY_DVR_DEFAULT_QUALITY= stringPreferencesKey("dvr_default_quality")
         /** Shared with DvrViewModel — same DataStore key "dvr_storage_path" */
         val KEY_DVR_STORAGE_PATH   = stringPreferencesKey("dvr_storage_path")
+        val KEY_TIMESHIFT_ENABLED  = booleanPreferencesKey("timeshift_enabled_v2")
         // Guide display
         val KEY_GUIDE_HOURS          = intPreferencesKey("guide_hours_to_show")
         val KEY_GUIDE_ROW_HEIGHT     = stringPreferencesKey("guide_row_height_mode")
@@ -290,6 +307,11 @@ class SettingsViewModel @Inject constructor(
         // Parental controls
         val KEY_PARENTAL_ENABLED   = booleanPreferencesKey("parental_enabled")
         val KEY_PARENTAL_PIN       = stringPreferencesKey("parental_pin")
+        val KEY_LOCKED_LIVE_CATS   = stringSetPreferencesKey("locked_live_categories")
+        val KEY_LOCKED_MOVIE_CATS  = stringSetPreferencesKey("locked_movie_categories")
+        val KEY_LOCKED_SERIES_CATS = stringSetPreferencesKey("locked_series_categories")
+        val KEY_ACTIVE_PROFILE_ID  = stringPreferencesKey("active_profile_id")
+        val KEY_PROFILE_IDS        = stringSetPreferencesKey("profile_ids")
         // LibVLC engine options
         val KEY_VLC_AUDIO_OUTPUT      = stringPreferencesKey("vlc_audio_output")
         val KEY_VLC_AUDIO_RESAMPLER   = stringPreferencesKey("vlc_audio_resampler")
@@ -318,6 +340,21 @@ class SettingsViewModel @Inject constructor(
 
     init {
         viewModelScope.launch { loadAll() }
+        viewModelScope.launch {
+            xtreamRepository.observeHiddenCategoryIds(CategoryContentType.LIVE).collect {
+                _state.value = _state.value.copy(hiddenLiveCategories = it)
+            }
+        }
+        viewModelScope.launch {
+            xtreamRepository.observeHiddenCategoryIds(CategoryContentType.MOVIES).collect {
+                _state.value = _state.value.copy(hiddenMovieCategories = it)
+            }
+        }
+        viewModelScope.launch {
+            xtreamRepository.observeHiddenCategoryIds(CategoryContentType.SERIES).collect {
+                _state.value = _state.value.copy(hiddenSeriesCategories = it)
+            }
+        }
     }
 
     private suspend fun loadAll() {
@@ -347,6 +384,8 @@ class SettingsViewModel @Inject constructor(
             epgTimeFormat          = prefs[KEY_EPG_TIME_FORMAT]       ?: "24h",
             epgShowDescriptions    = prefs[KEY_EPG_DESCRIPTIONS]     ?: true,
             epgCompactMode         = prefs[KEY_EPG_COMPACT]          ?: false,
+            epgThirdPartyEnabled   = prefs[KEY_EPG_THIRD_PARTY_ENABLED] ?: true,
+            epgThirdPartyUrl       = prefs[KEY_EPG_THIRD_PARTY_URL]   ?: DEFAULT_THIRD_PARTY_EPG_URL,
             // Appearance
             appTheme               = appThemeFromName(prefs[KEY_APP_THEME]),
             accentColorHex         = prefs[KEY_ACCENT_COLOR]         ?: "#06B6D4",
@@ -370,8 +409,8 @@ class SettingsViewModel @Inject constructor(
             imageCacheMb           = prefs[KEY_IMAGE_CACHE_MB]       ?: 128,
             epgCacheDurationHours  = prefs[KEY_EPG_CACHE_HOURS]      ?: 24,
             // Performance — Live TV
-            liveNetworkCacheMs     = prefs[KEY_LIVE_NET_CACHE]       ?: 3000,
-            liveAudioBufferMs      = prefs[KEY_LIVE_AUDIO_BUFFER]    ?: 500,
+            liveNetworkCacheMs     = prefs[KEY_LIVE_NET_CACHE]       ?: 800,
+            liveAudioBufferMs      = prefs[KEY_LIVE_AUDIO_BUFFER]    ?: 250,
             liveClockJitter        = prefs[KEY_LIVE_CLOCK_JITTER]    ?: true,
             // Performance — VOD
             vodNetworkCacheMs      = prefs[KEY_VOD_NET_CACHE]        ?: 2000,
@@ -391,10 +430,11 @@ class SettingsViewModel @Inject constructor(
             dvrNotificationsEnabled = prefs[KEY_DVR_NOTIFICATIONS]    ?: true,
             dvrDefaultQuality      = prefs[KEY_DVR_DEFAULT_QUALITY]   ?: "Original",
             dvrStoragePath         = prefs[KEY_DVR_STORAGE_PATH],
+            timeshiftEnabled       = prefs[KEY_TIMESHIFT_ENABLED]     ?: false,
             // Guide display
             guideHoursToShow       = prefs[KEY_GUIDE_HOURS]          ?: 4,
             guideRowHeightMode     = prefs[KEY_GUIDE_ROW_HEIGHT]      ?: "Normal",
-            guideEpgPreloadRows    = prefs[KEY_GUIDE_EPG_PRELOAD]     ?: 30,
+            guideEpgPreloadRows    = prefs[KEY_GUIDE_EPG_PRELOAD]     ?: 80,
             guideShowChannelNumbers = prefs[KEY_GUIDE_SHOW_CH_NUM]   ?: true,
             guideAutoScrollToNow   = prefs[KEY_GUIDE_AUTO_SCROLL]     ?: true,
             // Category customization
@@ -407,13 +447,18 @@ class SettingsViewModel @Inject constructor(
             // Parental controls
             parentalEnabled        = prefs[KEY_PARENTAL_ENABLED]      ?: false,
             parentalPin            = prefs[KEY_PARENTAL_PIN]          ?: "",
+            lockedLiveCategories   = prefs[KEY_LOCKED_LIVE_CATS]      ?: emptySet(),
+            lockedMovieCategories  = prefs[KEY_LOCKED_MOVIE_CATS]     ?: emptySet(),
+            lockedSeriesCategories = prefs[KEY_LOCKED_SERIES_CATS]    ?: emptySet(),
+            activeProfileId        = prefs[KEY_ACTIVE_PROFILE_ID]     ?: "default",
+            profileIds             = (prefs[KEY_PROFILE_IDS] ?: setOf("default")).toList().sorted(),
             // LibVLC engine options
             vlcAudioOutput         = prefs[KEY_VLC_AUDIO_OUTPUT]      ?: "android_audiotrack",
-            vlcAudioResampler      = prefs[KEY_VLC_AUDIO_RESAMPLER]   ?: "soxr",
-            vlcChromaFormat        = prefs[KEY_VLC_CHROMA_FORMAT]     ?: "RV32",
+            vlcAudioResampler      = prefs[KEY_VLC_AUDIO_RESAMPLER]   ?: "ugly",
+            vlcChromaFormat        = prefs[KEY_VLC_CHROMA_FORMAT]     ?: "RV16",
             vlcSubtitleEncoding    = prefs[KEY_VLC_SUB_ENCODING]      ?: "auto",
-            vlcDropLateFrames      = prefs[KEY_VLC_DROP_LATE_FRAMES]  ?: false,
-            vlcSkipFrames          = prefs[KEY_VLC_SKIP_FRAMES]       ?: false,
+            vlcDropLateFrames      = prefs[KEY_VLC_DROP_LATE_FRAMES]  ?: true,
+            vlcSkipFrames          = prefs[KEY_VLC_SKIP_FRAMES]       ?: true,
             vlcHwSubtitles         = prefs[KEY_VLC_HW_SUBTITLES]      ?: false,
             vlcClockJitterMs       = prefs[KEY_VLC_CLOCK_JITTER_MS]   ?: 0,
             vlcNetworkMtu          = prefs[KEY_VLC_NETWORK_MTU]       ?: 0,
@@ -431,6 +476,18 @@ class SettingsViewModel @Inject constructor(
             showChannelNumbersInPlayer = prefs[KEY_SHOW_CH_NUM_PLAYER]     ?: false,
             defaultRecordingDurationMin= prefs[KEY_DEFAULT_REC_DURATION]   ?: 60,
             recordInBackground         = prefs[KEY_RECORD_IN_BACKGROUND]   ?: true
+        )
+        xtreamRepository.importHiddenCategoriesIfEmpty(
+            CategoryContentType.LIVE,
+            prefs[KEY_HIDDEN_LIVE_CATS] ?: emptySet()
+        )
+        xtreamRepository.importHiddenCategoriesIfEmpty(
+            CategoryContentType.MOVIES,
+            prefs[KEY_HIDDEN_MOVIE_CATS] ?: emptySet()
+        )
+        xtreamRepository.importHiddenCategoriesIfEmpty(
+            CategoryContentType.SERIES,
+            prefs[KEY_HIDDEN_SERIES_CATS] ?: emptySet()
         )
         autoRegisterCurrentLoginIfNeeded(prefs)
     }
@@ -575,29 +632,53 @@ class SettingsViewModel @Inject constructor(
      * Switch to a saved account — loads its credentials into the connection fields,
      * saves them to DataStore, and reconnects.
      */
-    fun switchToAccount(account: SavedAccount) {
+    fun switchToAccount(account: SavedAccount, onComplete: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
-            context.dataStore.edit { prefs ->
-                prefs[LoginViewModel.SERVER_URL_KEY] = account.serverUrl
-                prefs[LoginViewModel.USERNAME_KEY]   = account.username
-                prefs[LoginViewModel.PASSWORD_KEY]   = account.password
-                prefs[KEY_ACTIVE_ACCOUNT_ID]         = account.id
-            }
             _state.value = _state.value.copy(
-                serverUrl       = account.serverUrl,
-                username        = account.username,
-                password        = account.password,
-                activeAccountId = account.id,
-                isLoading       = true,
-                statusMessage   = null
+                isLoading = true,
+                statusMessage = "Connecting to ${account.nickname.ifBlank { account.serverUrl }}...",
+                isError = false
             )
             val (ok, msg) = xtreamRepository.testConnection(account.serverUrl, account.username, account.password)
+            if (ok) {
+                context.dataStore.edit { prefs ->
+                    prefs[LoginViewModel.SERVER_URL_KEY] = account.serverUrl.trimEnd('/')
+                    prefs[LoginViewModel.USERNAME_KEY] = account.username
+                    prefs[LoginViewModel.PASSWORD_KEY] = account.password
+                    prefs[LoginViewModel.LOGIN_MODE_KEY] = "XTREAM"
+                    prefs[KEY_ACTIVE_ACCOUNT_ID] = account.id
+                }
+                // Module 3.2 — cascade-clear the previous account's cached channels/EPG
+                // before the new provider goes live so data can't leak across accounts.
+                xtreamRepository.switchAccount(
+                    XtreamProfile(
+                        id = account.id,
+                        name = account.nickname.ifBlank { "Provider" },
+                        serverUrl = account.serverUrl,
+                        username = account.username,
+                        password = account.password,
+                        isActive = true
+                    )
+                )
+            }
             _state.value = _state.value.copy(
-                isLoading     = false,
-                isConnected   = ok,
-                statusMessage = if (ok) "Switched to ${account.nickname}" else "Failed: $msg",
-                isError       = !ok
+                serverUrl = if (ok) account.serverUrl else _state.value.serverUrl,
+                username = if (ok) account.username else _state.value.username,
+                password = if (ok) account.password else _state.value.password,
+                activeAccountId = if (ok) account.id else _state.value.activeAccountId,
+                availableLiveCategories = if (ok) emptyList() else _state.value.availableLiveCategories,
+                availableMovieCategories = if (ok) emptyList() else _state.value.availableMovieCategories,
+                availableSeriesCategories = if (ok) emptyList() else _state.value.availableSeriesCategories,
+                isLoading = false,
+                isConnected = ok || _state.value.isConnected,
+                statusMessage = if (ok) {
+                    "Switched to ${account.nickname.ifBlank { "provider" }}. Content is refreshing."
+                } else {
+                    "Switch failed: $msg"
+                },
+                isError = !ok
             )
+            onComplete(ok)
         }
     }
 
@@ -617,7 +698,9 @@ class SettingsViewModel @Inject constructor(
                     prefs[LoginViewModel.PASSWORD_KEY]   = s.password
                     prefs[LoginViewModel.LOGIN_MODE_KEY] = "XTREAM"
                 }
-                xtreamRepository.connect(XtreamProfile("default", "Default",
+                // Applying new/edited credentials may point at a different provider —
+                // clear the old account's cached catalog first (Module 3.2).
+                xtreamRepository.switchAccount(XtreamProfile("default", "Default",
                     s.serverUrl, s.username, s.password, true))
                 _state.value = _state.value.copy(
                     isLoading = false, isConnected = true,
@@ -655,6 +738,13 @@ class SettingsViewModel @Inject constructor(
     fun setEpgTimeFormat(v: String)        { save { it[KEY_EPG_TIME_FORMAT]      = v }; _state.value = _state.value.copy(epgTimeFormat = v) }
     fun setEpgShowDescriptions(v: Boolean) { save { it[KEY_EPG_DESCRIPTIONS]    = v }; _state.value = _state.value.copy(epgShowDescriptions = v) }
     fun setEpgCompactMode(v: Boolean)      { save { it[KEY_EPG_COMPACT]         = v }; _state.value = _state.value.copy(epgCompactMode = v) }
+    fun setEpgThirdPartyEnabled(v: Boolean) { save { it[KEY_EPG_THIRD_PARTY_ENABLED] = v }; _state.value = _state.value.copy(epgThirdPartyEnabled = v) }
+    fun setEpgThirdPartyUrl(v: String) {
+        val clean = v.trim()
+        save { it[KEY_EPG_THIRD_PARTY_URL] = clean }
+        _state.value = _state.value.copy(epgThirdPartyUrl = clean)
+    }
+    fun resetEpgThirdPartyUrl() = setEpgThirdPartyUrl(DEFAULT_THIRD_PARTY_EPG_URL)
 
     // ── Appearance setters ─────────────────────────────────────────────────────
     fun setAccentColor(v: String)          { save { it[KEY_ACCENT_COLOR]        = v }; _state.value = _state.value.copy(accentColorHex = v) }
@@ -718,6 +808,11 @@ class SettingsViewModel @Inject constructor(
     }
     /** Clears the custom DVR storage path — resets to internal app files dir. */
     fun clearDvrStoragePath() = setDvrStoragePath(null)
+    /** Enable/disable the live-TV timeshift ring buffer. */
+    fun setTimeshiftEnabled(v: Boolean) {
+        save { it[KEY_TIMESHIFT_ENABLED] = v }
+        _state.value = _state.value.copy(timeshiftEnabled = v)
+    }
     // ── Guide display setters ─────────────────────────────────────────────────────
     fun setGuideHoursToShow(v: Int)        { save { it[KEY_GUIDE_HOURS]         = v }; _state.value = _state.value.copy(guideHoursToShow = v) }
     fun setGuideRowHeightMode(v: String)   { save { it[KEY_GUIDE_ROW_HEIGHT]    = v }; _state.value = _state.value.copy(guideRowHeightMode = v) }
@@ -748,26 +843,27 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun toggleHiddenLiveCategory(categoryId: String) {
-        val current = _state.value.hiddenLiveCategories
-        val updated = if (categoryId in current) current - categoryId else current + categoryId
-        save { it[KEY_HIDDEN_LIVE_CATS] = updated }
-        _state.value = _state.value.copy(hiddenLiveCategories = updated)
+        viewModelScope.launch {
+            xtreamRepository.toggleCategoryVisibility(CategoryContentType.LIVE, categoryId)
+        }
     }
     fun toggleHiddenMovieCategory(categoryId: String) {
-        val current = _state.value.hiddenMovieCategories
-        val updated = if (categoryId in current) current - categoryId else current + categoryId
-        save { it[KEY_HIDDEN_MOVIE_CATS] = updated }
-        _state.value = _state.value.copy(hiddenMovieCategories = updated)
+        viewModelScope.launch {
+            xtreamRepository.toggleCategoryVisibility(CategoryContentType.MOVIES, categoryId)
+        }
     }
     fun toggleHiddenSeriesCategory(categoryId: String) {
-        val current = _state.value.hiddenSeriesCategories
-        val updated = if (categoryId in current) current - categoryId else current + categoryId
-        save { it[KEY_HIDDEN_SERIES_CATS] = updated }
-        _state.value = _state.value.copy(hiddenSeriesCategories = updated)
+        viewModelScope.launch {
+            xtreamRepository.toggleCategoryVisibility(CategoryContentType.SERIES, categoryId)
+        }
     }
-    fun resetHiddenLiveCategories()   { save { it[KEY_HIDDEN_LIVE_CATS]  = emptySet() }; _state.value = _state.value.copy(hiddenLiveCategories = emptySet()) }
-    fun resetHiddenMovieCategories()  { save { it[KEY_HIDDEN_MOVIE_CATS] = emptySet() }; _state.value = _state.value.copy(hiddenMovieCategories = emptySet()) }
-    fun resetHiddenSeriesCategories() { save { it[KEY_HIDDEN_SERIES_CATS]= emptySet() }; _state.value = _state.value.copy(hiddenSeriesCategories = emptySet()) }
+    fun resetHiddenLiveCategories() = showAllCategories(CategoryContentType.LIVE)
+    fun resetHiddenMovieCategories() = showAllCategories(CategoryContentType.MOVIES)
+    fun resetHiddenSeriesCategories() = showAllCategories(CategoryContentType.SERIES)
+
+    private fun showAllCategories(contentType: String) {
+        viewModelScope.launch { xtreamRepository.showAllCategories(contentType) }
+    }
 
     // ── Parental Controls ─────────────────────────────────────────────────────
 
@@ -792,6 +888,60 @@ class SettingsViewModel @Inject constructor(
     fun verifyParentalPin(rawPin: String): Boolean =
         _state.value.parentalPin.isNotEmpty() && hashPin(rawPin) == _state.value.parentalPin
 
+    fun toggleLockedLiveCategory(categoryId: String) {
+        val next = _state.value.lockedLiveCategories.toMutableSet().also { set ->
+            if (!set.add(categoryId)) set.remove(categoryId)
+        }
+        _state.value = _state.value.copy(lockedLiveCategories = next)
+        save { it[KEY_LOCKED_LIVE_CATS] = next }
+    }
+
+    fun toggleLockedMovieCategory(categoryId: String) {
+        val next = _state.value.lockedMovieCategories.toMutableSet().also { set ->
+            if (!set.add(categoryId)) set.remove(categoryId)
+        }
+        _state.value = _state.value.copy(lockedMovieCategories = next)
+        save { it[KEY_LOCKED_MOVIE_CATS] = next }
+    }
+
+    fun toggleLockedSeriesCategory(categoryId: String) {
+        val next = _state.value.lockedSeriesCategories.toMutableSet().also { set ->
+            if (!set.add(categoryId)) set.remove(categoryId)
+        }
+        _state.value = _state.value.copy(lockedSeriesCategories = next)
+        save { it[KEY_LOCKED_SERIES_CATS] = next }
+    }
+
+    fun isLiveCategoryLocked(categoryId: String): Boolean =
+        _state.value.parentalEnabled &&
+            _state.value.parentalPin.isNotEmpty() &&
+            categoryId in _state.value.lockedLiveCategories
+
+    fun isMovieCategoryLocked(categoryId: String): Boolean =
+        _state.value.parentalEnabled &&
+            _state.value.parentalPin.isNotEmpty() &&
+            categoryId in _state.value.lockedMovieCategories
+
+    fun isSeriesCategoryLocked(categoryId: String): Boolean =
+        _state.value.parentalEnabled &&
+            _state.value.parentalPin.isNotEmpty() &&
+            categoryId in _state.value.lockedSeriesCategories
+
+    fun setActiveProfile(profileId: String) {
+        val id = profileId.trim().ifBlank { "default" }
+        val ids = (_state.value.profileIds + id).distinct().sorted()
+        _state.value = _state.value.copy(activeProfileId = id, profileIds = ids)
+        save {
+            it[KEY_ACTIVE_PROFILE_ID] = id
+            it[KEY_PROFILE_IDS] = ids.toSet()
+        }
+    }
+
+    fun addProfile(name: String) {
+        val id = name.trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "_").ifBlank { return }
+        setActiveProfile(id)
+    }
+
     private fun hashPin(raw: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         return digest.digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -814,7 +964,6 @@ class SettingsViewModel @Inject constructor(
     fun setVlcClockJitterMs(v: Int)        { save { it[KEY_VLC_CLOCK_JITTER_MS]  = v }; _state.value = _state.value.copy(vlcClockJitterMs = v) }
     fun setVlcNetworkMtu(v: Int)           { save { it[KEY_VLC_NETWORK_MTU]      = v }; _state.value = _state.value.copy(vlcNetworkMtu = v) }
     fun setVlcVerboseLog(v: Boolean)       { save { it[KEY_VLC_VERBOSE_LOG]      = v }; _state.value = _state.value.copy(vlcVerboseLog = v) }
-
     // ── Player Experience setters ─────────────────────────────────────────────
     fun setSkipInterval(v: Int)            { save { it[KEY_SKIP_INTERVAL]          = v }; _state.value = _state.value.copy(skipIntervalSeconds = v) }
     fun setControlsAutoHide(v: Int)        { save { it[KEY_CONTROLS_AUTOHIDE]      = v }; _state.value = _state.value.copy(controlsAutoHideSeconds = v) }

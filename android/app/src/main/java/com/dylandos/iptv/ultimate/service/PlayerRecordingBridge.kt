@@ -43,7 +43,20 @@ object PlayerRecordingBridge {
 
     /** True if the given URL is the same as the one currently playing. */
     fun isPlayingUrl(url: String): Boolean =
-        _currentPlaybackUrl?.equals(url, ignoreCase = false) == true
+        urlsMatch(_currentPlaybackUrl, url)
+
+    fun urlsMatch(a: String?, b: String?): Boolean {
+        val left = normalizeStreamUrl(a)
+        val right = normalizeStreamUrl(b)
+        return left.isNotBlank() && left == right
+    }
+
+    private fun normalizeStreamUrl(url: String?): String =
+        url
+            ?.trim()
+            ?.replace("&amp;", "&")
+            ?.trimEnd('/')
+            .orEmpty()
 
     // ── TEE start request (RecordingService → PlayerScreen) ──────────────────
 

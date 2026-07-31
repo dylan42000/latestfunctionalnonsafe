@@ -83,9 +83,15 @@ object NetworkModule {
 
     @Provides
     @Singleton
-    fun provideXtreamRepository(okHttpClient: OkHttpClient, gson: Gson): XtreamRepository {
+    fun provideXtreamRepository(
+        okHttpClient: OkHttpClient,
+        gson: Gson,
+        hiddenCategoryDao: com.dylandos.iptv.ultimate.data.db.dao.HiddenCategoryDao,
+        channelDao: com.dylandos.iptv.ultimate.data.db.dao.ChannelDao,
+        epgProgramDao: com.dylandos.iptv.ultimate.data.db.dao.EpgProgramDao
+    ): XtreamRepository {
         // Repository uses OkHttp directly so the server URL can be fully dynamic.
-        return XtreamRepository(okHttpClient, gson)
+        return XtreamRepository(okHttpClient, gson, hiddenCategoryDao, channelDao, epgProgramDao)
     }
 
     // ── TMDB (The Movie Database) ──────────────────────────────────────────

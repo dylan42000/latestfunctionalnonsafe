@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.painter.ColorPainter
 import coil.compose.AsyncImage
 import com.dylandos.iptv.ultimate.ui.theme.DylandosPalette
+import androidx.compose.ui.graphics.graphicsLayer
 
 /**
  * ChannelCard — Premium live-TV channel card for the DYLANDOS grid.
@@ -55,14 +56,10 @@ fun ChannelCard(
 ) {
     var isFocused by remember { mutableStateOf(false) }
 
-    // Spring-based scale: 1.0 at rest → 1.08 when focused
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.08f else 1.0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness    = Spring.StiffnessLow,
-        ),
-        label = "channelCardScale",
+        targetValue = if (isFocused) 1.04f else 1.0f,
+        animationSpec = tween(150),
+        label = "channelScale"
     )
 
     // Infinite pulse animation for the live-dot
@@ -79,7 +76,10 @@ fun ChannelCard(
 
     GlassCard(
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .onFocusChanged { isFocused = it.isFocused }
             .width(200.dp)
             .height(140.dp),

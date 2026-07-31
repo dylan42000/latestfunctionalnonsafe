@@ -1,3 +1,4 @@
+---
 name: Dylandos Debug and Fix Windows Savior for IPTV
 description: >
   The ultimate all-in-one Windows/Electron IPTV diagnostic, repair, and testing agent

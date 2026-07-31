@@ -1,34 +1,49 @@
 package com.dylandos.iptv.ultimate.ui.screens.series
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.paging.compose.LazyPagingItems
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -36,11 +51,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.painter.ColorPainter
@@ -51,9 +65,13 @@ import com.dylandos.iptv.ultimate.data.model.XtreamSeries
 import com.dylandos.iptv.ultimate.data.model.XtreamSeriesInfo
 import com.dylandos.iptv.ultimate.data.db.entity.WatchHistoryEntity
 import com.dylandos.iptv.ultimate.data.util.displaySeasons
+import com.dylandos.iptv.ultimate.ui.focus.isRemoteConfirmKey
 import com.dylandos.iptv.ultimate.ui.navigation.Screen
+import com.dylandos.iptv.ultimate.ui.navigation.navigateSafe
 import com.dylandos.iptv.ultimate.ui.theme.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import androidx.compose.runtime.withFrameNanos
 
 private const val SERIES_COLS = 5
 
@@ -69,43 +87,251 @@ private const val SERIES_COLS = 5
 @Composable
 fun SeriesScreen(
     navController: NavController,
-    viewModel: SeriesViewModel = hiltViewModel()
+    viewModel: SeriesViewModel = hiltViewModel(),
+    settingsViewModel: com.dylandos.iptv.ultimate.ui.screens.settings.SettingsViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val settingsState by settingsViewModel.state.collectAsState()
     val navigateToPlayer by viewModel.navigateToPlayer.collectAsState()
+    val navigateToDetail by viewModel.navigateToDetail.collectAsState()
+    // Paginated series list — only 20 items decoded into memory at a time (OOM fix).
+    val lazySeries = viewModel.pagingData.collectAsLazyPagingItems()
+    // Collected from a DEDICATED StateFlow — separate from uiState so that adding/
+    // removing a favorite does NOT trigger a full-grid recomposition.
+    val favoriteIds by viewModel.favoriteSeriesIds.collectAsState()
+    var unlockedCategories by remember { mutableStateOf(setOf<String>()) }
+    var pinPromptCategory by remember { mutableStateOf<String?>(null) }
+    var pinDigits by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf<String?>(null) }
+
+    fun requestCategory(categoryId: String) {
+        val locked = settingsViewModel.isSeriesCategoryLocked(categoryId) &&
+            categoryId !in unlockedCategories
+        if (locked) {
+            pinPromptCategory = categoryId
+            pinDigits = ""
+            pinError = null
+        } else {
+            viewModel.selectCategory(categoryId)
+        }
+    }
     val categoryFR  = remember { FocusRequester() }
-    val firstItemFR = remember { FocusRequester() }  // focuses item[0] in grid
+    val gridEntryFR = remember { FocusRequester() }
+    val firstPosterBringIntoView = remember { BringIntoViewRequester() }
+    val categoryListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = uiState.categoryRailFirstVisibleIndex,
+        initialFirstVisibleItemScrollOffset = uiState.categoryRailFirstVisibleOffset
+    )
+    val seriesGridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = uiState.gridFirstVisibleItemIndex,
+        initialFirstVisibleItemScrollOffset = uiState.gridFirstVisibleItemOffset
+    )
+
+    // ONE-SHOT focus flag: category rail auto-focus runs only once per screen entry.
+    // Without this guard, every cold recomposition (rotation, process kill) re-fires
+    // the focus request, snapping focus to the category rail even when the user was
+    // navigating the poster grid. Mirrors the same fix already applied in MoviesScreen.
+    var initialFocusDone by remember { mutableStateOf(false) }
+    var pendingGridFocusMove by remember { mutableStateOf(false) }
+    var moveFocusAfterCategoryLoad by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.loadIfNeeded()
-        try { categoryFR.requestFocus() } catch (_: Exception) {}
+        // Search → Series detail: consume pending open on first composition as well as resume.
+        viewModel.consumePendingOpenIfAny()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.consumePendingOpenIfAny()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(uiState.selectedSeries?.seriesId) {
+        uiState.selectedSeries?.seriesId?.let { viewModel.loadSelectedSeriesDetails(it) }
+    }
+
+    // Focus the category rail ONE TIME when categories first become available.
+    // Subsequent data reloads (cache refresh, category switch) do NOT re-focus.
+    LaunchedEffect(uiState.categories.isNotEmpty(), lazySeries.itemCount, initialFocusDone) {
+        if (uiState.categories.isNotEmpty() && !initialFocusDone) {
+            initialFocusDone = true
+            kotlinx.coroutines.delay(120)
+            val maxIdx = (uiState.itemCount - 1).coerceAtLeast(0)
+            val restoredIndex = (uiState.focusedRow * SERIES_COLS + uiState.focusedCol)
+                .coerceIn(0, maxIdx)
+            val shouldRestoreGrid =
+                uiState.itemCount > 0 &&
+                (uiState.gridFirstVisibleItemIndex > 0 || restoredIndex > 0 || uiState.selectedCategoryId != "ALL")
+
+            if (shouldRestoreGrid) {
+                runCatching { seriesGridState.scrollToItem(restoredIndex) }
+                runCatching { gridEntryFR.requestFocus() }
+            } else {
+                runCatching { categoryFR.requestFocus() }
+            }
+        }
+    }
+
+    // CRITICAL-003 FIX: When the series detail popup closes, scroll grid to the focused
+    // item and restore focus to it. Without this scroll+focus pair, requestFocus() on a
+    // card that is outside the viewport silently fails → entire D-pad stops working.
+    var prevShowPopup by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.showPopup) {
+        val wasDismissed = prevShowPopup && !uiState.showPopup
+        prevShowPopup = uiState.showPopup
+        if (wasDismissed && uiState.itemCount > 0) {
+            delay(80)   // let Dialog leave-animation finish before scrolling
+            val entryIdx = (uiState.focusedRow * SERIES_COLS + uiState.focusedCol)
+                .coerceIn(0, (uiState.itemCount - 1).coerceAtLeast(0))
+            runCatching { seriesGridState.scrollToItem(entryIdx) }
+            delay(48)   // wait for recompose after scroll
+            runCatching { gridEntryFR.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(seriesGridState) {
+        snapshotFlow { seriesGridState.firstVisibleItemIndex to seriesGridState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (index, offset) ->
+                viewModel.onGridScrollChanged(index, offset)
+            }
+    }
+
+    LaunchedEffect(categoryListState) {
+        snapshotFlow { categoryListState.firstVisibleItemIndex to categoryListState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (index, offset) ->
+                viewModel.onCategoryRailScrollChanged(index, offset)
+            }
+    }
+
+    // After category content finishes loading, move focus to the grid if OK selected a category.
+    LaunchedEffect(uiState.isCategoryLoading, uiState.selectedCategoryId, lazySeries.itemCount) {
+        if (moveFocusAfterCategoryLoad && !uiState.isCategoryLoading && lazySeries.itemCount > 0) {
+            moveFocusAfterCategoryLoad = false
+            pendingGridFocusMove = true
+        }
+    }
+
+    // Defer category -> grid focus handoff until after category filter recomposition.
+    // Retry requestFocus until it succeeds (or timeout) — clearing the flag on a
+    // failed one-shot left Firestick stuck on the category rail after OK.
+    LaunchedEffect(
+        pendingGridFocusMove,
+        uiState.selectedCategoryId,
+        uiState.itemCount,
+        lazySeries.itemCount
+    ) {
+        if (!pendingGridFocusMove) return@LaunchedEffect
+        if (uiState.itemCount <= 0) {
+            runCatching { categoryFR.requestFocus() }
+            pendingGridFocusMove = false
+            return@LaunchedEffect
+        }
+        if (lazySeries.itemCount <= 0) {
+            return@LaunchedEffect
+        }
+        // Reset focus to (0,0) so gridEntryFR attaches to the first on-screen poster.
+        // Second category OK previously left FR on an off-screen index → focus trap.
+        viewModel.setFocus(0, 0)
+        seriesGridState.scrollToItem(0)
+        delay(48)
+        runCatching { firstPosterBringIntoView.bringIntoView() }
+        val deadline = System.nanoTime() + 3_000_000_000L // 3s — Firestick composition is slow
+        while (pendingGridFocusMove && System.nanoTime() < deadline) {
+            withFrameNanos { }
+            runCatching { firstPosterBringIntoView.bringIntoView() }
+            val focused = try {
+                when (val result: Any = gridEntryFR.requestFocus()) {
+                    is Boolean -> result
+                    else -> true
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            if (focused) {
+                pendingGridFocusMove = false
+                return@LaunchedEffect
+            }
+            delay(48)
+        }
+        pendingGridFocusMove = false
     }
 
     LaunchedEffect(navigateToPlayer) {
         navigateToPlayer?.let { route ->
-            // Reset BEFORE navigate: prevents LeftCompositionCancellationException.
-            // If onNavigatedToPlayer() ran after navigate(), the composition could be
-            // cancelled mid-block and the StateFlow would stay non-null, causing a
-            // double-navigate when the screen is recomposed on back-press.
             viewModel.onNavigatedToPlayer()
-            navController.navigate(route)
+            navController.navigateSafe(route)
         }
     }
+
+    LaunchedEffect(navigateToDetail) {
+        navigateToDetail?.let { seriesId ->
+            viewModel.onNavigatedToDetail()
+            navController.navigateSafe(Screen.SeriesDetail.createRoute(seriesId))
+        }
+    }
+
+    val focusedIndex = (uiState.focusedRow * SERIES_COLS + uiState.focusedCol)
+        .coerceIn(0, (uiState.itemCount - 1).coerceAtLeast(0))
+    val focusedSeries = if (uiState.itemCount > 0 && focusedIndex < lazySeries.itemCount) {
+        lazySeries[focusedIndex]
+    } else null
+    val ambientContext = LocalContext.current
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgBase)
+            .dylandosScreenBackground()
         // Note: NO onKeyEvent — Compose native TV focus traversal handles all D-pad.
         // Manual key interception fought with native traversal and caused focus to
         // escape to the TopAppBar back button → navigating back to Home screen.
     ) {
+        if (!focusedSeries?.cover.isNullOrBlank()) {
+            AsyncImage(
+                model = ImageRequest.Builder(ambientContext)
+                    .data(focusedSeries?.cover)
+                    .crossfade(180)
+                    .size(160, 90)
+                    .memoryCachePolicy(CachePolicy.DISABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .build(),
+                contentDescription = null,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = 0.22f },
+                contentScale = ContentScale.Crop
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color(0xCC050609),
+                                Color(0x99050609),
+                                Color(0xF0050609)
+                            )
+                        )
+                    )
+            )
+        }
+
         Column(modifier = Modifier.fillMaxSize()) {
 
             TopAppBar(
                 title = { Text("TV Series", fontWeight = FontWeight.Bold) },
                 navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
+                    IconButton(
+                        onClick = { navController.popBackStack() },
+                        modifier = Modifier.focusProperties { canFocus = false }
+                    ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Accent)
                     }
                 },
@@ -113,6 +339,26 @@ fun SeriesScreen(
                     containerColor = BgSurface,
                     titleContentColor = TextPrimary
                 )
+            )
+
+            SeriesCommandStrip(
+                seriesCount = uiState.itemCount,
+                categoryName = uiState.categories
+                    .firstOrNull { it.categoryId == uiState.selectedCategoryId }
+                    ?.categoryName
+                    ?: "All Series",
+                favoriteCount = favoriteIds.size,
+                watchedCount = uiState.watchedEpisodeIds.size
+            )
+            BingeRadarStrip(
+                series = focusedSeries,
+                seriesCount = uiState.itemCount,
+                favoriteCount = favoriteIds.size,
+                watchedCount = uiState.watchedEpisodeIds.size,
+                categoryName = uiState.categories
+                    .firstOrNull { it.categoryId == uiState.selectedCategoryId }
+                    ?.categoryName
+                    ?: "All Series"
             )
 
             when {
@@ -144,18 +390,26 @@ fun SeriesScreen(
                 }
 
                 else -> {
-                    Row(modifier = Modifier.fillMaxSize()) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Row(modifier = Modifier.fillMaxSize()) {
 
                         // ── Category Rail (12%) ───────────────────────────
                         SeriesCategoryRail(
                             categories = uiState.categories,
                             selectedId = uiState.selectedCategoryId,
-                            onSelected = { viewModel.selectCategory(it) },
+                            lockedIds = settingsState.lockedSeriesCategories.takeIf {
+                                settingsState.parentalEnabled && settingsState.parentalPin.isNotEmpty()
+                            }.orEmpty(),
+                            onSelected = {
+                                requestCategory(it)
+                                moveFocusAfterCategoryLoad = true
+                            },
+                            listState = categoryListState,
                             focusRequester = categoryFR,
-                            onRightKey = { try { firstItemFR.requestFocus() } catch (_: Exception) {} },
+                            onRightKey = { pendingGridFocusMove = true },
                             modifier = Modifier
                                 .fillMaxHeight()
-                                .weight(0.12f)
+                                .width(96.dp)
                         )
 
                         Box(
@@ -167,77 +421,268 @@ fun SeriesScreen(
 
                         // ── Poster Grid (88%) ─────────────────────────────
                         SeriesPosterGrid(
-                            series = uiState.filteredSeries,
-                            focusedRow = uiState.focusedRow,
-                            focusedCol = uiState.focusedCol,
-                            firstItemFR = firstItemFR,
+                            series = lazySeries,
+                            favoriteIds = favoriteIds,
+                            gridState = seriesGridState,
+                            entryItemFR = gridEntryFR,
+                            entryBringIntoView = firstPosterBringIntoView,
+                            entryItemIndex = if (pendingGridFocusMove) {
+                                0
+                            } else {
+                                uiState.focusedRow * SERIES_COLS + uiState.focusedCol
+                            }
+                                .coerceIn(0, (uiState.itemCount - 1).coerceAtLeast(0)),
                             categoryFR = categoryFR,
                             onItemFocused = { row, col -> viewModel.setFocus(row, col) },
                             onItemSelected = { series -> viewModel.openSeries(series) },
+                            onToggleFavorite = { series -> viewModel.toggleSeriesFavorite(series.seriesId) },
                             modifier = Modifier
                                 .fillMaxHeight()
-                                .weight(0.88f)
+                                .weight(1f)
                         )
+                        }
+                        if (uiState.isCategoryLoading) {
+                            CircularProgressIndicator(
+                                color = Accent,
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .size(36.dp)
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // ── Series detail: separate [Dialog] window = D-pad focus stays in seasons/episodes (not the grid) ─
-        if (uiState.showPopup && uiState.selectedSeries != null) {
-            Dialog(
-                onDismissRequest = { viewModel.closePopup() },
-                properties = DialogProperties(
-                    usePlatformDefaultWidth = false,
-                    dismissOnBackPress = true,
-                    dismissOnClickOutside = false,
-                    decorFitsSystemWindows = false
-                )
-            ) {
-                Box(Modifier.fillMaxSize()) {
-                    SeriesDetailPopup(
-                        series = uiState.selectedSeries!!,
-                        detail = uiState.seriesDetail,
-                        selectedSeason = uiState.selectedSeason,
-                        isLoading = uiState.detailLoading,
-                        error = uiState.detailError,
-                        resumeEpisode = uiState.resumeEpisode,
-                        watchedEpisodeIds = uiState.watchedEpisodeIds,
-                        viewModel = viewModel,
-                        onClose = { viewModel.closePopup() },
-                        onPlayEpisode = { episode ->
-                            viewModel.playMedia(episode)
+        // Series detail is a dedicated route (SeriesDetailScreen) — grid restores focus when it pops.
+
+        pinPromptCategory?.let { catId ->
+            AlertDialog(
+                onDismissRequest = { pinPromptCategory = null; pinDigits = ""; pinError = null },
+                title = { Text("Parental PIN") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Enter PIN to unlock this series category", color = TextSecondary)
+                        OutlinedTextField(
+                            value = pinDigits,
+                            onValueChange = { pinDigits = it.filter { c -> c.isDigit() }.take(4); pinError = null },
+                            label = { Text("4-digit PIN") },
+                            singleLine = true,
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword
+                            )
+                        )
+                        pinError?.let { Text(it, color = StatusError, fontSize = 12.sp) }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        if (settingsViewModel.verifyParentalPin(pinDigits)) {
+                            unlockedCategories = unlockedCategories + catId
+                            viewModel.selectCategory(catId)
+                            pinPromptCategory = null
+                            pinDigits = ""
+                            pinError = null
+                        } else {
+                            pinError = "Incorrect PIN"
                         }
+                    }) { Text("Unlock") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pinPromptCategory = null; pinDigits = ""; pinError = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun BingeRadarStrip(
+    series: XtreamSeries?,
+    seriesCount: Int,
+    favoriteCount: Int,
+    watchedCount: Int,
+    categoryName: String
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        color = BgSurface2.copy(alpha = 0.82f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, Accent.copy(alpha = 0.28f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            AccentBlue.copy(alpha = 0.14f),
+                            Accent.copy(alpha = 0.08f),
+                            Color.Transparent
+                        )
                     )
+                )
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(44.dp)
+                    .height(60.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(BgSurface3),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!series?.cover.isNullOrBlank()) {
+                    AsyncImage(
+                        model = series?.cover,
+                        contentDescription = series?.name,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                } else {
+                    Icon(Icons.Default.Theaters, null, tint = Accent, modifier = Modifier.size(24.dp))
                 }
             }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = series?.name ?: "Binge Radar",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = series?.genre?.takeIf { it.isNotBlank() } ?: "Focused shelf: $categoryName",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BingeRadarChip("%,d shows".format(seriesCount), Accent)
+                    BingeRadarChip("$favoriteCount favorites", StatusError)
+                    BingeRadarChip("$watchedCount watched", StatusSuccess)
+                    series?.rating?.takeIf { it.isNotBlank() }?.let { BingeRadarChip("rating $it", StatusWarning) }
+                }
+            }
+            BingeRadarChip("OK opens seasons", StatusInfo)
+        }
+    }
+}
+
+@Composable
+private fun BingeRadarChip(label: String, color: Color) {
+    Surface(
+        color = color.copy(alpha = 0.13f),
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.32f))
+    ) {
+        Text(
+            text = label,
+            color = color,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun SeriesCommandStrip(
+    seriesCount: Int,
+    categoryName: String,
+    favoriteCount: Int,
+    watchedCount: Int
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.horizontalGradient(
+                    listOf(BgSurface2, BgBabyBlue.copy(alpha = 0.70f), BgSurface)
+                )
+            )
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        SeriesCommandChip(Icons.Default.Theaters, "%,d series".format(seriesCount), Accent)
+        SeriesCommandChip(Icons.Default.GridView, categoryName, AccentBlue, Modifier.weight(1f))
+        SeriesCommandChip(Icons.Default.Favorite, "$favoriteCount favorites", StatusError)
+        SeriesCommandChip(Icons.Default.CheckCircle, "$watchedCount watched", StatusSuccess)
+        SeriesCommandChip(Icons.Default.Keyboard, "OK seasons · LEFT categories · BACK closes", StatusInfo, Modifier.weight(1.2f))
+    }
+}
+
+@Composable
+private fun SeriesCommandChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.height(36.dp),
+        color = color.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.30f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(icon, null, tint = color, modifier = Modifier.size(15.dp))
+            Text(
+                text = label,
+                color = TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
 
 // ── Category Rail ─────────────────────────────────────────────────────────────
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun SeriesCategoryRail(
     categories: List<XtreamCategory>,
     selectedId: String,
+    lockedIds: Set<String> = emptySet(),
     onSelected: (String) -> Unit,
+    listState: LazyListState,
     focusRequester: FocusRequester,
     onRightKey: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
+        state = listState,
         modifier = modifier
-            .background(BgSurface)
+            .background(Color(0x660B1220))
             .focusRequester(focusRequester)
-            .onKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionRight) {
-                    onRightKey(); true
-                } else false
+            // CRITICAL-002: Block UP key from escaping to TopAppBar back button.
+            // Same protection that SeriesPosterGrid applies for row-0 grid cards.
+            .focusProperties {
+                up = FocusRequester.Cancel
+                left = FocusRequester.Cancel
             },
         contentPadding = PaddingValues(vertical = 4.dp)
     ) {
-        itemsIndexed(categories) { _, cat ->
+        itemsIndexed(categories, key = { _, cat -> cat.categoryId }) { _, cat ->
             val isSelected = cat.categoryId == selectedId
             val interactionSource = remember { MutableInteractionSource() }
             val isFocused by interactionSource.collectIsFocusedAsState()
@@ -261,18 +706,45 @@ private fun SeriesCategoryRail(
                             )
                         else Modifier
                     )
-                    .clickable { onSelected(cat.categoryId) }
                     .focusable(interactionSource = interactionSource)
+                    .onKeyEvent { event ->
+                        when {
+                            event.isRemoteConfirmKey() -> {
+                                onSelected(cat.categoryId)
+                                true
+                            }
+                            event.type == KeyEventType.KeyDown && event.key == Key.DirectionRight -> {
+                                onRightKey()
+                                true
+                            }
+                            event.type == KeyEventType.KeyDown && event.key == Key.DirectionLeft -> true
+                            else -> false
+                        }
+                    }
+                    .clickable {
+                        onSelected(cat.categoryId)
+                    }
                     .padding(horizontal = 8.dp, vertical = 10.dp)
             ) {
-                Text(
-                    text = cat.categoryName,
-                    color = if (isSelected) Accent else TextSecondary,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                    fontSize = 11.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (cat.categoryId in lockedIds && cat.categoryId != selectedId) {
+                        Icon(
+                            Icons.Default.Lock,
+                            contentDescription = "Locked",
+                            tint = StatusWarning,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        text = cat.categoryName,
+                        color = if (isSelected) Accent else TextSecondary,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        fontSize = 10.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
@@ -283,36 +755,44 @@ private fun SeriesCategoryRail(
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun SeriesPosterGrid(
-    series: List<XtreamSeries>,
-    focusedRow: Int,
-    focusedCol: Int,
-    firstItemFR: FocusRequester,    // focuses item[0] when entering from category rail
-    categoryFR: FocusRequester,     // used by LEFT-edge cards to return to category rail
+    series: LazyPagingItems<XtreamSeries>,
+    favoriteIds: Set<Int>,
+    gridState: LazyGridState,
+    entryItemFR: FocusRequester,
+    entryBringIntoView: BringIntoViewRequester,
+    entryItemIndex: Int,
+    categoryFR: FocusRequester,
     onItemFocused: (row: Int, col: Int) -> Unit,
     onItemSelected: (XtreamSeries) -> Unit,
+    onToggleFavorite: (XtreamSeries) -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyVerticalGrid(
+        state = gridState,
         columns = GridCells.Fixed(SERIES_COLS),
         modifier = modifier
-            // Prevent focus escaping UPWARD to TopAppBar back button at row 0
             .focusProperties { up = FocusRequester.Cancel },
         contentPadding = PaddingValues(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        itemsIndexed(series) { index, s ->
+        items(
+            count = series.itemCount,
+            key = series.itemKey { it.seriesId }
+        ) { index ->
+            val s = series[index] ?: return@items
             val row = index / SERIES_COLS
             val col = index % SERIES_COLS
-            val isGridFocused = row == focusedRow && col == focusedCol
 
             SeriesPosterCard(
                 series = s,
-                isGridFocused = isGridFocused,
+                isFavorite = favoriteIds.contains(s.seriesId),
                 col = col,
-                focusRequester = if (index == 0) firstItemFR else null,
+                focusRequester = if (index == entryItemIndex) entryItemFR else null,
+                bringIntoViewRequester = if (index == entryItemIndex) entryBringIntoView else null,
                 onFocused = { onItemFocused(row, col) },
                 onSelected = { onItemSelected(s) },
+                onToggleFavorite = { onToggleFavorite(s) },
                 onLeftEdge = { try { categoryFR.requestFocus() } catch (_: Exception) {} }
             )
         }
@@ -322,49 +802,73 @@ private fun SeriesPosterGrid(
 @Composable
 private fun SeriesPosterCard(
     series: XtreamSeries,
-    isGridFocused: Boolean,
+    isFavorite: Boolean = false,
     col: Int,
     focusRequester: FocusRequester? = null,
+    bringIntoViewRequester: BringIntoViewRequester? = null,
     onFocused: () -> Unit,
     onSelected: () -> Unit,
+    onToggleFavorite: () -> Unit,
     onLeftEdge: (() -> Unit)? = null
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isCompFocused by interactionSource.collectIsFocusedAsState()
-    val showFocus = isGridFocused || isCompFocused
+    val showFocus = isCompFocused
 
+    // PERF FIX (HIGH-006): tween(120) replaces MediumBouncy spring — same fix applied in
+    // MoviesScreen. 40+ simultaneous spring animations caused visible frame drops on Firestick 4K
+    // during D-pad navigation. Linear tween at 120ms is imperceptible to the user but costs
+    // ~4x fewer animation frames per card.
     val scale by androidx.compose.animation.core.animateFloatAsState(
         targetValue = if (showFocus) 1.08f else 1f,
-        animationSpec = androidx.compose.animation.core.spring(
-            dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
-            stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
-        ),
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 120),
         label = "seriesScale"
     )
 
     Box(
         modifier = Modifier
             .aspectRatio(2f / 3f)
-            .scale(scale)
-            .clip(RoundedCornerShape(8.dp))
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(RoundedCornerShape(7.dp))
+            .then(if (bringIntoViewRequester != null) Modifier.bringIntoViewRequester(bringIntoViewRequester) else Modifier)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .focusable(interactionSource = interactionSource)
             .onFocusChanged { if (it.isFocused) onFocused() }
             .onKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown &&
-                    event.key == Key.DirectionLeft && col == 0 && onLeftEdge != null) {
-                    onLeftEdge(); true
-                } else false
+                when {
+                    // DPAD_CENTER / Enter / BUTTON_A — explicit confirm key on Firestick
+                    event.isRemoteConfirmKey() -> { onSelected(); true }
+                    event.type == KeyEventType.KeyUp && event.key == Key.Menu -> {
+                        onToggleFavorite(); true
+                    }
+                    // LEFT at column 0 → return focus to category rail
+                    event.type == KeyEventType.KeyDown &&
+                    event.key == Key.DirectionLeft && col == 0 && onLeftEdge != null -> {
+                        onLeftEdge(); true
+                    }
+                    else -> false
+                }
             }
             .clickable { onSelected() }
-            .then(if (showFocus) Modifier.border(2.5.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
+            .then(if (showFocus) Modifier.border(2.5.dp, Color(0xFFFF6B7A), RoundedCornerShape(7.dp)) else Modifier)
     ) {
         if (!series.cover.isNullOrBlank()) {
             val context = LocalContext.current
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(series.cover)
-                    .crossfade(true)
+                    .crossfade(false)
+                    .diskCacheKey("series_${series.seriesId}")
+                    .memoryCacheKey("series_${series.seriesId}")
+                    // PERF: Decode at thumbnail size to prevent GC thrashing.
+                    // A 5-col 1080p grid needs ~150×225 px per poster.
+                    .size(150, 225)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .networkCachePolicy(CachePolicy.ENABLED)
                     .build(),
                 contentDescription = series.name,
                 modifier = Modifier.fillMaxSize(),
@@ -382,6 +886,24 @@ private fun SeriesPosterCard(
             }
         }
 
+        if (!series.rating.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(5.dp)
+                    .background(Color(0xFFE53935), RoundedCornerShape(5.dp))
+                    .padding(horizontal = 5.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = series.rating,
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1
+                )
+            }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -390,19 +912,28 @@ private fun SeriesPosterCard(
                 .padding(8.dp)
         ) {
             Column {
-                Text(series.name, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                Text(series.name, color = TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (!series.rating.isNullOrBlank()) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Icon(Icons.Default.Star, contentDescription = null, tint = StatusWarning, modifier = Modifier.size(10.dp))
-                        Text(series.rating, color = TextSecondary, fontSize = 9.sp)
-                    }
-                }
             }
         }
 
         if (showFocus) {
             Box(modifier = Modifier.fillMaxSize().background(Accent.copy(alpha = 0.08f)))
+        }
+
+        // S-015: Heart icon hint — shows when focused to indicate long-press adds to favorites
+        if (showFocus) {
+            Icon(
+                imageVector = Icons.Outlined.FavoriteBorder,
+                contentDescription = "Add to favorites",
+                tint = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(16.dp)
+                    .background(Color(0x66000000), androidx.compose.foundation.shape.CircleShape)
+                    .padding(2.dp)
+            )
         }
     }
 }
@@ -411,7 +942,7 @@ private fun SeriesPosterCard(
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun SeriesDetailPopup(
+internal fun SeriesDetailPopup(
     series: XtreamSeries,
     detail: XtreamSeriesInfo?,
     selectedSeason: Int,
@@ -419,31 +950,32 @@ private fun SeriesDetailPopup(
     error: String?,
     resumeEpisode: WatchHistoryEntity?,
     watchedEpisodeIds: Set<String>,
+    recommendations: List<XtreamSeries>,
     viewModel: SeriesViewModel,
     onClose: () -> Unit,
-    onPlayEpisode: (Episode) -> Unit
+    onPlayEpisode: (Episode) -> Unit,
+    fullScreen: Boolean = false
 ) {
-    val cardFocus = remember { FocusRequester() }
-    LaunchedEffect(detail, isLoading, error) {
-        if (!isLoading) {
-            delay(120)
-            runCatching { cardFocus.requestFocus() }
-        }
-    }
+    val isFavorite by viewModel.isFavoriteFlow(series.seriesId).collectAsState(initial = false)
+    // Do NOT focus the outer Card — that races seasons/episodes and forces users to
+    // press Center before DPAD works. SeriesDetailTwoPane owns initial focus.
+
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0x80000000))
+            .background(if (fullScreen) BgBase else Color(0x80000000))
     ) {
         Card(
             modifier = Modifier
-                .fillMaxWidth(0.78f)
-                .fillMaxHeight(0.82f)
-                .align(Alignment.Center)
-                .padding(12.dp)
-                .focusRequester(cardFocus)
-                .focusable()
+                .then(
+                    if (fullScreen) Modifier.fillMaxSize()
+                    else Modifier
+                        .fillMaxWidth(0.78f)
+                        .fillMaxHeight(0.82f)
+                        .align(Alignment.Center)
+                        .padding(12.dp)
+                )
                 .onKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && event.key == Key.Back) {
                         onClose()
@@ -451,37 +983,75 @@ private fun SeriesDetailPopup(
                     } else false
                 },
             colors = CardDefaults.cardColors(containerColor = BgElevated),
-            shape = RoundedCornerShape(12.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 20.dp)
+            shape = if (fullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = if (fullScreen) 0.dp else 20.dp)
         ) {
             Column(Modifier.fillMaxSize()) {
                 // Header: poster + title + short plot; close is remote-only (Back) / mouse click
-                Row(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(BgSurface2)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.Top
                 ) {
-                    if (!series.cover.isNullOrBlank()) {
-                        val popupContext = LocalContext.current
+                    val popupContext = LocalContext.current
+                    val headerBackdrop = detail?.info?.backdropPath?.firstOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: series.backdropPath?.firstOrNull()?.takeIf { it.isNotBlank() }
+                        ?: series.cover?.takeIf { it.isNotBlank() }
+
+                    if (!headerBackdrop.isNullOrBlank()) {
                         AsyncImage(
                             model = ImageRequest.Builder(popupContext)
-                                .data(series.cover)
+                                .data(headerBackdrop)
                                 .crossfade(true)
                                 .build(),
-                            contentDescription = series.name,
+                            contentDescription = null,
                             modifier = Modifier
-                                .size(72.dp)
-                                .clip(RoundedCornerShape(8.dp)),
+                                .fillMaxWidth()
+                                .height(132.dp),
                             contentScale = ContentScale.Crop,
                             placeholder = ColorPainter(BgSurface3),
                             error = ColorPainter(BgSurface3),
                             fallback = ColorPainter(BgSurface3),
                         )
-                        Spacer(modifier = Modifier.width(12.dp))
                     }
-                    Column(Modifier.weight(1f)) {
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(132.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0x55000000), Color(0xC0000000), BgSurface2)
+                                )
+                            )
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        if (!series.cover.isNullOrBlank()) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(popupContext)
+                                    .data(series.cover)
+                                    .crossfade(true)
+                                    .build(),
+                                contentDescription = series.name,
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(RoundedCornerShape(8.dp)),
+                                contentScale = ContentScale.Crop,
+                                placeholder = ColorPainter(BgSurface3),
+                                error = ColorPainter(BgSurface3),
+                                fallback = ColorPainter(BgSurface3),
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                        }
+
+                        Column(Modifier.weight(1f)) {
                         Text(
                             text = series.name,
                             color = TextPrimary,
@@ -490,13 +1060,58 @@ private fun SeriesDetailPopup(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (detail != null && !detail.info.plot.isNullOrBlank()) {
+
+                        val info = detail?.info
+                        val rating = info?.rating5Based?.takeIf { it > 0.0 }
+                            ?: series.rating5Based.takeIf { it > 0.0 }
+                        val year = info?.releaseDate?.take(4)
+                            ?: series.releaseDate?.take(4)
+                        val genre = info?.genre?.split(",")?.firstOrNull()?.trim()
+                            ?: series.genre?.split(",")?.firstOrNull()?.trim()
+                        val runtime = info?.episodeRunTime?.trim()?.takeIf { !it.isNullOrBlank() }
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                        ) {
+                            if (rating != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Star,
+                                        contentDescription = null,
+                                        tint = StatusWarning,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "%.1f".format(rating),
+                                        color = StatusWarning,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                            if (!year.isNullOrBlank()) {
+                                SeriesMetaBadge(year)
+                            }
+                            if (!genre.isNullOrBlank()) {
+                                SeriesMetaBadge(genre)
+                            }
+                            if (!runtime.isNullOrBlank()) {
+                                SeriesMetaBadge(runtime)
+                            }
+                        }
+
+                        if (!info?.plot.isNullOrBlank()) {
                             Text(
-                                text = detail.info.plot,
+                                text = info?.plot ?: "",
                                 color = TextSecondary,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp,
-                                maxLines = 2,
+                                fontSize = if (fullScreen) 14.sp else 12.sp,
+                                lineHeight = if (fullScreen) 20.sp else 16.sp,
+                                maxLines = if (fullScreen) 5 else 2,
                                 overflow = TextOverflow.Ellipsis
                             )
                         } else {
@@ -508,16 +1123,85 @@ private fun SeriesDetailPopup(
                                 lineHeight = 15.sp
                             )
                         }
+
+                        val director = info?.director?.trim()?.ifBlank { null }
+                            ?: series.director?.trim()?.ifBlank { null }
+                        if (!director.isNullOrBlank()) {
+                            Text(
+                                text = "Director: $director",
+                                color = TextTertiary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+
+                        val cast = info?.cast?.trim()?.ifBlank { null }
+                            ?: series.cast?.trim()?.ifBlank { null }
+                        if (!cast.isNullOrBlank()) {
+                            Text(
+                                text = "Cast: $cast",
+                                color = TextTertiary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 1.dp)
+                            )
+                        }
                     }
-                    IconButton(
-                        onClick = onClose,
-                        modifier = Modifier.align(Alignment.CenterVertically)
+                        // Favorite toggle
+                        IconButton(
+                            onClick = { viewModel.toggleSeriesFavorite(series.seriesId) },
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                        ) {
+                            Icon(
+                                if (isFavorite) Icons.Default.Star else Icons.Outlined.FavoriteBorder,
+                                contentDescription = if (isFavorite) "Remove from Favorites" else "Add to Favorites",
+                                tint = if (isFavorite) androidx.compose.ui.graphics.Color(0xFFFFD700) else TextSecondary
+                            )
+                        }
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Close",
+                                tint = TextSecondary
+                            )
+                        }
+                    }
+                }
+                if (recommendations.isNotEmpty()) {
+                    // Non-focusable strip — recommendations above seasons polluted DPAD
+                    // paths and stole focus from Resume / first season.
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(BgSurface2)
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "Close",
-                            tint = TextSecondary
+                        Text(
+                            "YOU MAY ALSO LIKE",
+                            color = Accent,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            letterSpacing = 1.sp
                         )
+                        LazyRow(
+                            userScrollEnabled = false,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(top = 6.dp)
+                        ) {
+                            items(recommendations.take(6), key = { "rec_${it.seriesId}" }) { recommendation ->
+                                SeriesRecommendationCard(
+                                    series = recommendation,
+                                    onClick = { viewModel.openSeries(recommendation) },
+                                    focusable = false
+                                )
+                            }
+                        }
                     }
                 }
                 HorizontalDivider(color = BorderDefault, thickness = 1.dp)
@@ -570,6 +1254,80 @@ private fun SeriesDetailPopup(
     }
 }
 
+@Composable
+private fun SeriesRecommendationCard(
+    series: XtreamSeries,
+    onClick: () -> Unit,
+    focusable: Boolean = true
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .width(190.dp)
+            .height(54.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (focused) FocusBgStrong else BgSurface3)
+            .border(
+                if (focused) 2.dp else 1.dp,
+                if (focused) Accent else BorderDefault,
+                RoundedCornerShape(8.dp)
+            )
+            .then(if (focusable) Modifier.focusable() else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .onKeyEvent { event ->
+                if (focusable && event.isRemoteConfirmKey()) {
+                    onClick()
+                    true
+                } else {
+                    false
+                }
+            }
+            .clickable(enabled = focusable, onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AsyncImage(
+            model = series.cover,
+            contentDescription = series.name,
+            modifier = Modifier
+                .width(40.dp)
+                .fillMaxHeight()
+                .background(BgElevated),
+            contentScale = ContentScale.Crop
+        )
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                series.name,
+                color = TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (series.rating5Based > 0.0) {
+                Text(
+                    "★ %.1f".format(series.rating5Based),
+                    color = StatusWarning,
+                    fontSize = 9.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SeriesMetaBadge(text: String) {
+    Box(
+        modifier = Modifier
+            .background(BgSurface3, RoundedCornerShape(4.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    ) {
+        Text(text, color = TextSecondary, fontSize = 11.sp)
+    }
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun SeriesDetailTwoPane(
@@ -591,16 +1349,50 @@ private fun SeriesDetailTwoPane(
     val resumeFr = remember { FocusRequester() }
     val episodes = viewModel.episodesForSeason(detail, selectedSeason)
 
-    LaunchedEffect(orderedSeasons, resumeEpisode) {
-        delay(100)
-        when {
-            resumeEpisode != null -> {
-                try { resumeFr.requestFocus() } catch (_: Exception) {}
+    // Counter-based trigger: incrementing it re-launches the LaunchedEffect without
+    // the self-cancellation race that a boolean flag would introduce.
+    var wantEpisodeFocusTick by remember { mutableStateOf(0) }
+    LaunchedEffect(wantEpisodeFocusTick) {
+        if (wantEpisodeFocusTick == 0) return@LaunchedEffect
+        // Small delay lets the episode LazyColumn recompose with the newly selected
+        // season before we fire the FocusRequester.
+        delay(32)
+        runCatching { firstEpisodeFr.requestFocus() }
+    }
+
+    LaunchedEffect(orderedSeasons.size, resumeEpisode?.episodeId, selectedSeason) {
+        // Retry until Resume / first season accepts focus. Detail + seasons often
+        // compose after the first frame on Firestick — a short window forced users
+        // to press Center before D-pad worked.
+        if (orderedSeasons.isEmpty() && resumeEpisode == null) return@LaunchedEffect
+        val deadline = System.nanoTime() + 2_500_000_000L
+        while (System.nanoTime() < deadline) {
+            delay(50)
+            val focused = when {
+                resumeEpisode != null -> try {
+                    when (val result: Any = resumeFr.requestFocus()) {
+                        is Boolean -> result
+                        else -> true
+                    }
+                } catch (_: Throwable) {
+                    false
+                }
+                orderedSeasons.isNotEmpty() -> {
+                    val sn = orderedSeasons.first().seasonNumber
+                    try {
+                        val fr = seasonFr[sn]
+                        if (fr == null) false
+                        else when (val result: Any = fr.requestFocus()) {
+                            is Boolean -> result
+                            else -> true
+                        }
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                else -> false
             }
-            orderedSeasons.isNotEmpty() -> {
-                val sn = orderedSeasons.first().seasonNumber
-                try { seasonFr[sn]?.requestFocus() } catch (_: Exception) {}
-            }
+            if (focused) return@LaunchedEffect
         }
     }
 
@@ -621,7 +1413,7 @@ private fun SeriesDetailTwoPane(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(BgBase)
+            .dylandosScreenBackground()
     ) {
         if (resumeEpisode != null) {
             Button(
@@ -645,7 +1437,7 @@ private fun SeriesDetailTwoPane(
                             true
                         } else false
                     },
-                colors = ButtonDefaults.buttonColors(containerColor = AccentSecondary)
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914))
             ) {
                 Icon(
                     Icons.Default.PlayArrow,
@@ -702,7 +1494,7 @@ private fun SeriesDetailTwoPane(
                             },
                             onDpadRight = {
                                 if (episodeCount > 0) {
-                                    try { firstEpisodeFr.requestFocus() } catch (_: Exception) {}
+                                    wantEpisodeFocusTick++
                                     true
                                 } else false
                             }
@@ -818,13 +1610,21 @@ private fun SeriesSeasonListItem(
                 RoundedCornerShape(8.dp)
             )
             .focusRequester(focusRequester)
-            .focusable(interactionSource = interactionSource)
             .onFocusChanged { if (it.isFocused) onSelect() }
+            .focusable(interactionSource = interactionSource)
             .onKeyEvent { e ->
                 if (e.type != KeyEventType.KeyDown) return@onKeyEvent false
-                when (e.key) {
-                    Key.DirectionUp -> onDpadUp()
-                    Key.DirectionRight -> onDpadRight()
+                when {
+                    e.isRemoteConfirmKey() -> {
+                        onSelect()
+                        onDpadRight()
+                        true
+                    }
+                    e.key == Key.DirectionUp -> onDpadUp()
+                    e.key == Key.DirectionRight -> {
+                        onSelect()
+                        onDpadRight()
+                    }
                     else -> false
                 }
             }
@@ -877,10 +1677,17 @@ private fun EpisodeRow(
             )
             .focusable(interactionSource = interactionSource)
             .onKeyEvent { e ->
-                if (e.type == KeyEventType.KeyDown && e.key == Key.DirectionLeft) {
-                    onDpadLeftToSeasons()
-                    true
-                } else false
+                when {
+                    e.isRemoteConfirmKey() -> {
+                        onPlay()
+                        true
+                    }
+                    e.type == KeyEventType.KeyDown && e.key == Key.DirectionLeft -> {
+                        onDpadLeftToSeasons()
+                        true
+                    }
+                    else -> false
+                }
             }
             .clickable(
                 interactionSource = interactionSource,

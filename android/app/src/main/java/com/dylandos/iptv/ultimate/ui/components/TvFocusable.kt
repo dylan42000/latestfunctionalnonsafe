@@ -15,12 +15,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.dylandos.iptv.ultimate.ui.focus.isRemoteConfirmKey
 import com.dylandos.iptv.ultimate.ui.theme.LocalDylandosColors
 
 /**
@@ -36,25 +38,33 @@ import com.dylandos.iptv.ultimate.ui.theme.LocalDylandosColors
  *
  * Focus effect:
  *   • Solid colored background (theme focusBgStrong) — instantly visible
- *   • Thick bright neon border (pulsing 0.55 → 1.0 alpha, 700 ms breath cycle)
- *   • Scale spring pop (1.10× default)
+ *   • Bright border on focus (snappy 100 ms tween — replaces infinite glow pulse)
+ *   • Modest scale pop (1.04× default) that does not clip adjacent TV cards
  */
 
 /**
- * Primary TV focus modifier — theme-aware via LocalDylandosColors.
+ * Theme-aware TV focus modifier via LocalDylandosColors.
+ *
+ * Prefer [com.dylandos.iptv.ultimate.ui.focus.dylandosFocusable] for clickable rows/buttons
+ * that need OK/Enter confirm. Use this when you need theme focus colors / scale and either
+ * no click, or a parent-owned click path.
  *
  * Pass explicit [borderColor]/[bgFocused] to override; null (default) → theme palette.
  * Pass an external [interactionSource] so parent composables can observe child focus
  * (e.g. a Card border lighting up when a button inside it has focus).
+ *
+ * When [onClick] is provided, Firestick OK / Enter / BUTTON_A confirm keys invoke it
+ * (same contract as [com.dylandos.iptv.ultimate.ui.focus.dylandosFocusable]).
  */
 fun Modifier.tvFocusable(
     focusRequester: FocusRequester? = null,
     interactionSource: MutableInteractionSource? = null,
     borderColor: Color? = null,
     bgFocused: Color? = null,
-    scaleOnFocus: Float = 1.10f,
-    borderWidth: Dp = 4.dp,
-    cornerRadius: Dp = 8.dp
+    scaleOnFocus: Float = 1.04f,
+    borderWidth: Dp = 2.5.dp,
+    cornerRadius: Dp = 8.dp,
+    onClick: (() -> Unit)? = null
 ): Modifier = composed {
     val themeColors = LocalDylandosColors.current
     val resolvedBorder = borderColor ?: themeColors.accent
@@ -63,37 +73,48 @@ fun Modifier.tvFocusable(
     val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
     val isFocused by resolvedInteractionSource.collectIsFocusedAsState()
 
+    // PERF FIX: tween(100) replaces MediumBouncy spring + infinite glow pulse.
+    // The infinite pulse kept Compose animation thread permanently busy on every focused element.
+    // The bouncy spring caused 3+ animation frames per D-pad keypress across 25+ visible grid items.
+    // tween(100) is imperceptible to the user but costs 4x fewer frames.
     val scale by animateFloatAsState(
         targetValue  = if (isFocused) scaleOnFocus else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness    = Spring.StiffnessMediumLow
-        ),
+        animationSpec = tween(durationMillis = 100),
         label = "tvFocusScale"
-    )
-
-    val infiniteTransition = rememberInfiniteTransition(label = "focusPulse")
-    val glowAlpha by infiniteTransition.animateFloat(
-        initialValue  = 0.55f,
-        targetValue   = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation  = tween(700, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "glowPulse"
     )
 
     this
         .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
         .focusable(interactionSource = resolvedInteractionSource)
-        .scale(scale)
+        .then(
+            if (onClick != null) {
+                Modifier
+                    .onKeyEvent { event ->
+                        if (event.isRemoteConfirmKey()) {
+                            onClick()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .clickable(
+                        interactionSource = resolvedInteractionSource,
+                        indication = null,
+                        onClick = onClick
+                    )
+            } else Modifier
+        )
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
         .then(
             if (isFocused) Modifier.background(resolvedBg, RoundedCornerShape(cornerRadius))
             else Modifier
         )
         .then(
             if (isFocused) Modifier.border(
-                BorderStroke(borderWidth, resolvedBorder.copy(alpha = glowAlpha)),
+                BorderStroke(borderWidth, resolvedBorder),
                 RoundedCornerShape(cornerRadius)
             )
             else Modifier
@@ -110,8 +131,8 @@ fun Modifier.tvCardFocusable(
     focusRequester = focusRequester,
     borderColor    = null,   // → LocalDylandosColors.current.accent
     bgFocused      = null,   // → LocalDylandosColors.current.focusBgStrong
-    scaleOnFocus   = 1.12f,
-    borderWidth    = 3.5.dp,
+    scaleOnFocus   = 1.05f,
+    borderWidth    = 2.5.dp,
     cornerRadius   = 10.dp
 )
 
@@ -131,8 +152,8 @@ fun Modifier.tvButtonFocusable(
         interactionSource = interactionSource,
         borderColor       = themeColors.accentSecondary,
         bgFocused         = themeColors.focusBgButton,
-        scaleOnFocus      = 1.08f,
-        borderWidth       = 3.5.dp,
+        scaleOnFocus      = 1.04f,
+        borderWidth       = 2.5.dp,
         cornerRadius      = 8.dp
     )
 }
@@ -164,12 +185,10 @@ fun TvFocusableCard(
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused         by interactionSource.collectIsFocusedAsState()
 
+    // PERF FIX: tween(100) replaces MediumBouncy spring — same fix as tvFocusable.
     val scale by animateFloatAsState(
         targetValue   = if (isFocused) 1.05f else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness    = Spring.StiffnessMediumLow
-        ),
+        animationSpec = tween(durationMillis = 100),
         label = "tvCardScale"
     )
     val borderColor by animateColorAsState(
@@ -180,7 +199,10 @@ fun TvFocusableCard(
 
     Box(
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .border(
                 BorderStroke(if (isFocused) 3.dp else 0.dp, borderColor),
                 RoundedCornerShape(cornerRadius)

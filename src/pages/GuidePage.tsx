@@ -17,6 +17,7 @@ import {
 import { EpgGrid } from '../components/EpgGrid';
 import { RecordingButton } from '../components/RecordingButton';
 import { useLogoUrl } from '../services/logoCache';
+import { useChannelEpg } from '../hooks/useChannelEpg';
 import type { AppSettings } from '../types/settings';
 import type { EPGData, EPGProgram } from '../types/epg';
 import type { XtreamCategory, XtreamChannel } from '../types/xtream';
@@ -28,6 +29,8 @@ interface GuidePageProps {
   favorites: string[];
   settings: AppSettings;
   isEpgLoading?: boolean;
+  activeCategoryId?: string | null;
+  onCategoryChange?: (categoryId: string) => void;
   onChannelSelect: (channel: XtreamChannel) => void;
   onToggleFavorite: (id: string) => void;
   onPlayCatchup?: (channel: XtreamChannel, program: EPGProgram) => void;
@@ -37,49 +40,6 @@ interface GuidePageProps {
 interface SelectedProgramState {
   channel: XtreamChannel;
   program: EPGProgram;
-}
-
-function normalizeChannelKey(value: string | number | null | undefined): string {
-  return String(value ?? '').trim().toLowerCase();
-}
-
-/**
- * Strip common IPTV group-prefix patterns like "US| ABC NEWS" → "abc news"
- * or "UK: BBC One" → "bbc one". Allows fuzzy matching against XMLTV display names.
- */
-function stripChannelPrefix(name: string): string {
-  // Remove "XX| " or "XX: " country/group prefix (e.g. "US| ", "UK: ", "FR| ")
-  return name.replace(/^[a-z]{2,4}[|:]\s*/i, '').trim().toLowerCase();
-}
-
-/**
- * Slug: strip ALL non-alphanumeric characters for aggressive matching.
- * "CNN International HD" → "cnninternationalhd"
- * "cnn-international.us" → "cnninternationalus"
- */
-function toSlug(value: string): string {
-  return value.replace(/[^a-z0-9]/gi, '').toLowerCase();
-}
-
-/**
- * Extract significant words (3+ chars) from a channel name.
- */
-function extractWords(name: string): string[] {
-  return name
-    .replace(/[^a-z0-9\s]/gi, ' ')
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(w => w.length >= 3);
-}
-
-/**
- * Score how well two word-sets match (0..1). Used as last-resort fuzzy match.
- */
-function wordOverlapScore(wordsA: string[], wordsB: string[]): number {
-  if (wordsA.length === 0 || wordsB.length === 0) return 0;
-  const setB = new Set(wordsB);
-  const matches = wordsA.filter(w => setB.has(w)).length;
-  return matches / Math.max(wordsA.length, wordsB.length);
 }
 
 function isProgramLive(program: EPGProgram, currentTime: Date): boolean {
@@ -253,6 +213,8 @@ export const GuidePage: React.FC<GuidePageProps> = ({
   favorites,
   settings,
   isEpgLoading = false,
+  activeCategoryId = null,
+  onCategoryChange,
   onChannelSelect,
   onToggleFavorite,
   onPlayCatchup,
@@ -260,10 +222,24 @@ export const GuidePage: React.FC<GuidePageProps> = ({
 }) => {
   const [currentTime, setCurrentTime] = useState(() => new Date());
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string | 'all'>('all');
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(activeCategoryId);
   const [showCategories, setShowCategories] = useState(false);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [selectedProgram, setSelectedProgram] = useState<SelectedProgramState | null>(null);
+
+  useEffect(() => {
+    if (activeCategoryId && activeCategoryId !== selectedCategoryId) {
+      setSelectedCategoryId(activeCategoryId);
+    }
+  }, [activeCategoryId, selectedCategoryId]);
+
+  useEffect(() => {
+    if (!selectedCategoryId && categories[0]?.category_id) {
+      const first = String(categories[0].category_id);
+      setSelectedCategoryId(first);
+      onCategoryChange?.(first);
+    }
+  }, [categories, selectedCategoryId, onCategoryChange]);
 
   // ── Category dropdown: use fixed positioning to escape overflow-hidden parent ──
   const filterBtnRef = useRef<HTMLButtonElement>(null);
@@ -281,6 +257,12 @@ export const GuidePage: React.FC<GuidePageProps> = ({
     setShowCategories(false);
     setDropdownPos(null);
   }, []);
+
+  const selectCategory = useCallback((categoryId: string) => {
+    setSelectedCategoryId(categoryId);
+    onCategoryChange?.(categoryId);
+    closeDropdown();
+  }, [onCategoryChange, closeDropdown]);
 
   // ── G key shortcut: toggle category dropdown ────────────────────────
   useEffect(() => {
@@ -304,151 +286,25 @@ export const GuidePage: React.FC<GuidePageProps> = ({
 
   const timeFormat = settings.epgTimeFormat || '24h';
 
-  const programLookup = useMemo(() => {
-    const lookup = new Map<string, EPGProgram[]>();
-
-    if (!epgData) {
-      return lookup;
-    }
-
-    console.log('[GuidePage] Building program lookup from EPG data...');
-    console.log('[GuidePage] EPG channels:', Object.keys(epgData.channels).length);
-    console.log('[GuidePage] EPG program keys:', Object.keys(epgData.programs).length);
-
-    for (const [channelId, programs] of Object.entries(epgData.programs)) {
-      const normalizedId = normalizeChannelKey(channelId);
-      if (normalizedId) {
-        lookup.set(normalizedId, programs);
-        // Also index by slug version of the ID
-        const slugId = toSlug(channelId);
-        if (slugId && !lookup.has(slugId)) lookup.set(slugId, programs);
-      }
-
-      const displayName = epgData.channels[channelId]?.displayName;
-      if (displayName) {
-        const normalizedName = normalizeChannelKey(displayName);
-        if (normalizedName && !lookup.has(normalizedName)) {
-          lookup.set(normalizedName, programs);
-        }
-        // Strip prefix: "US| CNN" → "cnn"
-        const stripped = stripChannelPrefix(normalizedName);
-        if (stripped && !lookup.has(stripped)) {
-          lookup.set(stripped, programs);
-        }
-        // Slug of display name: "CNN International HD" → "cnninternationalhd"
-        const slugName = toSlug(displayName);
-        if (slugName && !lookup.has(slugName)) {
-          lookup.set(slugName, programs);
-        }
-        // Slug of stripped name
-        const slugStripped = toSlug(stripped);
-        if (slugStripped && !lookup.has(slugStripped)) {
-          lookup.set(slugStripped, programs);
-        }
-      }
-    }
-
-    console.log('[GuidePage] Built lookup with', lookup.size, 'normalized keys');
-    console.log('[GuidePage] Sample lookup keys:', Array.from(lookup.keys()).slice(0, 10));
-
-    return lookup;
-  }, [epgData]);
-
-  // Fuzzy word-based fallback: build an array of (words[], programs[]) for last-resort matching
-  const programWordIndex = useMemo(() => {
-    if (!epgData) return [];
-    const entries: Array<{ words: string[]; programs: EPGProgram[] }> = [];
-    for (const [channelId, programs] of Object.entries(epgData.programs)) {
-      if (!programs.length) continue;
-      const displayName = epgData.channels[channelId]?.displayName ?? channelId;
-      const words = extractWords(stripChannelPrefix(displayName));
-      if (words.length > 0) {
-        entries.push({ words, programs });
-      }
-    }
-    return entries;
-  }, [epgData]);
-
-  const getProgramsForChannel = useCallback(
-    (channel: XtreamChannel): EPGProgram[] => {
-      const rawName = normalizeChannelKey(channel.name);
-      const strippedName = stripChannelPrefix(rawName);
-
-      // Tier 1: Exact / normalized key matches (fastest)
-      const tier1Keys = [
-        normalizeChannelKey(channel.epg_channel_id),
-        normalizeChannelKey(channel.stream_id),
-        rawName,
-        strippedName,
-        toSlug(channel.name),
-        toSlug(channel.epg_channel_id ?? ''),
-        toSlug(strippedName),
-      ].filter(Boolean);
-
-      for (const key of tier1Keys) {
-        const programs = programLookup.get(key);
-        if (programs?.length) {
-          return programs;
-        }
-      }
-
-      // Tier 2: Partial slug containment — EPG key contains or is contained in channel slug
-      const channelSlug = toSlug(channel.name);
-      if (channelSlug.length >= 4) {
-        for (const [key, programs] of programLookup) {
-          if (!programs.length) continue;
-          const keySlug = toSlug(key);
-          if (keySlug.length < 4) continue;
-          if (keySlug.includes(channelSlug) || channelSlug.includes(keySlug)) {
-            return programs;
-          }
-        }
-      }
-
-      // Tier 3: Word-overlap fuzzy match (use best score ≥ 0.6)
-      const channelWords = extractWords(strippedName);
-      if (channelWords.length === 0) return [];
-
-      let bestScore = 0;
-      let bestPrograms: EPGProgram[] | null = null;
-
-      for (const entry of programWordIndex) {
-        const score = wordOverlapScore(channelWords, entry.words);
-        if (score > bestScore) {
-          bestScore = score;
-          bestPrograms = entry.programs;
-        }
-      }
-
-      if (bestScore >= 0.6 && bestPrograms) {
-        return bestPrograms;
-      }
-
-      return [];
-    },
-    [programLookup, programWordIndex]
-  );
-
   const filteredChannels = useMemo(() => {
     const normalizedQuery = searchQuery.trim().toLowerCase();
 
     return channels.filter((channel) => {
-      // Normalize both sides to string — Xtream API sometimes returns category_id as a number
-      if (selectedCategoryId !== 'all' && String(channel.category_id) !== String(selectedCategoryId)) {
-        return false;
-      }
-
       if (favoritesOnly && !favorites.includes(String(channel.stream_id))) {
         return false;
       }
-
-      if (normalizedQuery && !channel.name.toLowerCase().includes(normalizedQuery)) {
+      if (normalizedQuery && !channel.name?.toLowerCase().includes(normalizedQuery)) {
         return false;
       }
-
       return true;
     });
-  }, [channels, favorites, favoritesOnly, searchQuery, selectedCategoryId]);
+  }, [channels, favorites, searchQuery, favoritesOnly]);
+
+  const { getProgramsForChannel } = useChannelEpg(
+    epgData,
+    filteredChannels,
+    settings.epgEnabled !== false
+  );
 
   const selectedCategory = useMemo(
     () => categories.find((category) => category.category_id === selectedCategoryId),
@@ -512,27 +368,10 @@ export const GuidePage: React.FC<GuidePageProps> = ({
               scrollbarColor: 'rgba(255,255,255,0.2) transparent',
             }}
           >
-            <button
-              onClick={() => {
-                setSelectedCategoryId('all');
-                closeDropdown();
-              }}
-              className={`w-full rounded-xl px-3 py-2.5 text-left text-sm font-medium transition-all ${
-                selectedCategoryId === 'all'
-                  ? 'bg-gradient-to-r from-cyan-500/20 to-blue-500/20 text-cyan-300 border border-cyan-400/30'
-                  : 'text-white/80 hover:bg-white/[0.08] hover:text-white border border-transparent'
-              }`}
-            >
-              All Categories
-            </button>
-            <div className="my-2 h-px bg-white/[0.06]" />
             {categories.map((category) => (
               <button
                 key={category.category_id}
-                onClick={() => {
-                  setSelectedCategoryId(String(category.category_id));
-                  closeDropdown();
-                }}
+                onClick={() => selectCategory(String(category.category_id))}
                 className={`w-full rounded-xl px-3 py-2.5 text-left text-sm font-medium transition-all ${
                   String(selectedCategoryId) === String(category.category_id)
                     ? 'bg-gradient-to-r from-cyan-500/20 to-blue-500/20 text-cyan-300 border border-cyan-400/30'
@@ -579,7 +418,7 @@ export const GuidePage: React.FC<GuidePageProps> = ({
             className="flex items-center gap-2 rounded-2xl border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-sm text-white/70 transition-colors hover:text-white hover:border-white/[0.15]"
           >
             <Filter size={14} />
-            <span>{selectedCategory?.category_name || 'All Categories'}</span>
+            <span>{selectedCategory?.category_name || 'Select category'}</span>
             <ChevronDown size={14} className={`transition-transform ${showCategories ? 'rotate-180' : ''}`} />
           </button>
         </div>

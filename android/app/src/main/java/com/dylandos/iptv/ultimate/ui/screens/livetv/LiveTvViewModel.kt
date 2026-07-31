@@ -2,18 +2,29 @@
 
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
-import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.dylandos.iptv.ultimate.data.db.dao.ChannelDao
+import com.dylandos.iptv.ultimate.data.db.dao.EpgChannelAliasDao
+import com.dylandos.iptv.ultimate.data.db.dao.EpgProgramDao
+import com.dylandos.iptv.ultimate.data.db.dao.FavoriteDao
 import com.dylandos.iptv.ultimate.data.db.entity.ChannelEntity
+import com.dylandos.iptv.ultimate.data.db.entity.EpgChannelAliasEntity
+import com.dylandos.iptv.ultimate.data.db.entity.EpgProgramEntity
+import com.dylandos.iptv.ultimate.data.db.entity.FavoriteEntity
 import com.dylandos.iptv.ultimate.data.filter.ContentFilterRepository
 import com.dylandos.iptv.ultimate.data.model.XtreamCategory
 import com.dylandos.iptv.ultimate.data.model.XtreamChannel
 import com.dylandos.iptv.ultimate.data.model.XtreamEpgProgram
 import com.dylandos.iptv.ultimate.data.network.XtreamRepository
+import com.dylandos.iptv.ultimate.data.network.CategoryContentType
+import com.dylandos.iptv.ultimate.data.network.EpgSourceDefaults
+import com.dylandos.iptv.ultimate.data.network.XmltvParser
 import com.dylandos.iptv.ultimate.data.util.sortCategories
 import com.dylandos.iptv.ultimate.ui.screens.settings.dataStore
+import com.dylandos.iptv.ultimate.ui.screens.guide.GuideViewModel
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
@@ -22,9 +33,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -41,8 +55,27 @@ class LiveTvViewModel @Inject constructor(
     private val xtreamRepository: XtreamRepository,
     private val contentFilterRepository: ContentFilterRepository,
     private val channelDao: ChannelDao,
+    private val epgProgramDao: EpgProgramDao,
+    private val epgChannelAliasDao: EpgChannelAliasDao,
+    private val favoriteDao: FavoriteDao,
+    private val savedStateHandle: SavedStateHandle,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
+
+    companion object {
+        private const val KEY_SELECTED_CATEGORY_ID = "live_selected_category_id"
+        private const val KEY_FOCUSED_CHANNEL_INDEX = "live_focused_channel_index"
+        private const val KEY_CHANNEL_LIST_INDEX = "live_channel_list_index"
+        private const val KEY_CHANNEL_LIST_OFFSET = "live_channel_list_offset"
+        private const val KEY_CATEGORY_LIST_INDEX = "live_category_list_index"
+        private const val KEY_CATEGORY_LIST_OFFSET = "live_category_list_offset"
+        const val MY_CHANNELS_CATEGORY_ID = "MY_CHANNELS"
+        private val MY_CHANNELS_CATEGORY = XtreamCategory(
+            MY_CHANNELS_CATEGORY_ID,
+            "★ Favorites",
+            0
+        )
+    }
 
     private fun normalizeCategoryId(raw: String?): String = raw?.trim().orEmpty()
 
@@ -50,13 +83,21 @@ class LiveTvViewModel @Inject constructor(
         return normalizeCategoryId(channelCategoryId) == normalizeCategoryId(selectedCategoryId)
     }
 
-    private val KEY_HIDDEN_LIVE  = stringSetPreferencesKey("hidden_live_categories")
     private val KEY_US_FIRST_LIVE = booleanPreferencesKey("us_en_first_live")
 
     /** 30-minute Room cache TTL — short enough to stay fresh, long enough to skip network on re-entry */
     private val ROOM_CACHE_TTL_MS = 30 * 60 * 1_000L
 
-    private val _uiState = MutableStateFlow(LiveTvUiState())
+    private val _uiState = MutableStateFlow(
+        LiveTvUiState(
+            selectedCategoryId = savedStateHandle[KEY_SELECTED_CATEGORY_ID] ?: "ALL",
+            focusedChannelIndex = (savedStateHandle[KEY_FOCUSED_CHANNEL_INDEX] ?: 0).coerceAtLeast(0),
+            channelListFirstVisibleIndex = (savedStateHandle[KEY_CHANNEL_LIST_INDEX] ?: 0).coerceAtLeast(0),
+            channelListFirstVisibleOffset = (savedStateHandle[KEY_CHANNEL_LIST_OFFSET] ?: 0).coerceAtLeast(0),
+            categoryListFirstVisibleIndex = (savedStateHandle[KEY_CATEGORY_LIST_INDEX] ?: 0).coerceAtLeast(0),
+            categoryListFirstVisibleOffset = (savedStateHandle[KEY_CATEGORY_LIST_OFFSET] ?: 0).coerceAtLeast(0)
+        )
+    )
     val uiState: StateFlow<LiveTvUiState> = _uiState.asStateFlow()
 
     // ── Category-name resolution via combined flows ───────────────────────────
@@ -66,23 +107,77 @@ class LiveTvViewModel @Inject constructor(
     // guaranteeing real display names — never raw numeric IDs — on every entry.
     private val _rawChannels = MutableStateFlow<List<XtreamChannel>>(emptyList())
     private val _serverCats  = MutableStateFlow<List<XtreamCategory>>(emptyList())
+    private var xmltvRefreshJob: Job? = null
+    private var backgroundEpgJob: Job? = null
 
     init {
         viewModelScope.launch {
-            combine(_rawChannels, _serverCats) { ch, cats -> ch to cats }
-                .collect { (channels, serverCats) ->
+            combine(
+                _rawChannels,
+                _serverCats,
+                xtreamRepository.observeHiddenCategoryIds(CategoryContentType.LIVE)
+            ) { ch, cats, hiddenIds -> Triple(ch, cats, hiddenIds) }
+                .collect { (channels, serverCats, hiddenIds) ->
                     if (channels.isEmpty()) return@collect
                     val prefs     = context.dataStore.data.first()
-                    val hiddenIds = prefs[KEY_HIDDEN_LIVE]     ?: emptySet()
                     val usFirst   = prefs[KEY_US_FIRST_LIVE] ?: true
                     val updated   = buildCategoryList(channels, hiddenIds, usFirst, serverCats)
-                    _uiState.update { it.copy(categories = updated) }
+                    _uiState.update { state ->
+                        val requestedCategory = normalizeCategoryId(state.selectedCategoryId)
+                        val activeCategory = when {
+                            requestedCategory.isBlank() -> "ALL"
+                            requestedCategory == "ALL" -> "ALL"
+                            requestedCategory == MY_CHANNELS_CATEGORY_ID -> MY_CHANNELS_CATEGORY_ID
+                            updated.any { normalizeCategoryId(it.categoryId) == requestedCategory } -> requestedCategory
+                            else -> "ALL"
+                        }
+                        val filtered = filterChannelsForCategory(
+                            state.channels.ifEmpty { channels },
+                            activeCategory,
+                            state.favoriteChannelIds
+                        )
+                        state.copy(
+                            categories = updated,
+                            selectedCategoryId = activeCategory,
+                            filteredChannels = filtered,
+                            focusedChannelIndex = if (filtered.isEmpty()) 0
+                                else state.focusedChannelIndex.coerceIn(0, filtered.lastIndex)
+                        )
+                    }
+                }
+        }
+        viewModelScope.launch {
+            favoriteDao.getAllFavorites()
+                .map { favorites ->
+                    favorites.asSequence()
+                        .filter { it.streamType == "live" }
+                        .map { it.streamId }
+                        .toSet()
+                }
+                .distinctUntilChanged()
+                .collect { favoriteIds ->
+                    val state = _uiState.value
+                    val filtered = if (state.selectedCategoryId == MY_CHANNELS_CATEGORY_ID) {
+                        state.channels.filter { it.streamId in favoriteIds }
+                    } else {
+                        state.filteredChannels
+                    }
+                    _uiState.value = state.copy(
+                        favoriteChannelIds = favoriteIds,
+                        filteredChannels = filtered
+                    )
                 }
         }
     }
 
     private var epgJob: Job? = null
     private var viewportEpgJob: Job? = null
+
+    // 220ms zap throttle — identical to PlayerViewModel.zapDebounceMs.
+    // Without this, holding D-pad fires ~20 zaps/second, each updating StateFlow + calling
+    // animateScrollToItem(), which queues coroutines faster than they can cancel each other.
+    private var zapJob: Job? = null
+    private val zapDebounceMs = 220L
 
     fun loadChannels(forceRefresh: Boolean = false) {
         // Skip if already loaded and data is fresh (in-memory cache + ViewModel not cleared)
@@ -96,12 +191,14 @@ class LiveTvViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isLoading = true, error = null)
             val prefs = context.dataStore.data.first()
-            val hiddenIds = prefs[KEY_HIDDEN_LIVE] ?: emptySet()
+            val hiddenIds = xtreamRepository.observeHiddenCategoryIds(CategoryContentType.LIVE).first()
             val usFirst   = prefs[KEY_US_FIRST_LIVE] ?: true
 
             // Track whether we already have data (re-entry vs first load)
             val wasLoaded = _uiState.value.channels.isNotEmpty()
             val keepCatId = _uiState.value.selectedCategoryId
+            val persistedCategoryId = normalizeCategoryId(savedStateHandle[KEY_SELECTED_CATEGORY_ID] ?: "")
+            val persistedFocusedIndex = (savedStateHandle[KEY_FOCUSED_CHANNEL_INDEX] ?: 0).coerceAtLeast(0)
 
             // ── Step 1: show Room cached channels instantly ─────────────────────
             val lastFetchedAt = channelDao.getLastFetchedAt()
@@ -114,30 +211,43 @@ class LiveTvViewModel @Inject constructor(
                 // On first load _serverCats is empty -> raw IDs briefly -> corrected below.
                 val categories = buildCategoryList(cachedChannels, hiddenIds, usFirst, _serverCats.value)
                 // Preserve selected category if re-entering screen; only reset on very first load
-                val requestedCat = if (wasLoaded) normalizeCategoryId(keepCatId) else "ALL"
+                val requestedCat = when {
+                    persistedCategoryId.isNotBlank() -> persistedCategoryId
+                    wasLoaded -> normalizeCategoryId(keepCatId)
+                    else -> "ALL"
+                }
                 val catId = when {
                     requestedCat.isBlank() -> "ALL"
                     requestedCat == "ALL" -> "ALL"
                     categories.any { normalizeCategoryId(it.categoryId) == requestedCat } -> requestedCat
                     else -> "ALL"
                 }
-                val filtered = if (catId == "ALL") cachedChannels
-                               else cachedChannels.filter { categoryMatches(it.categoryId, catId) }
+                val filtered = filterChannelsForCategory(
+                    cachedChannels,
+                    catId,
+                    _uiState.value.favoriteChannelIds
+                )
                 val boundedFocused = if (filtered.isEmpty()) 0
-                    else _uiState.value.focusedChannelIndex.coerceIn(0, filtered.lastIndex)
+                    else {
+                        val requestedIndex = if (wasLoaded) _uiState.value.focusedChannelIndex else persistedFocusedIndex
+                        requestedIndex.coerceIn(0, filtered.lastIndex)
+                    }
                 _uiState.value = _uiState.value.copy(
                     categories = categories,
                     selectedCategoryId = catId,
                     channels = cachedChannels,
                     filteredChannels = filtered,
                     focusedChannelIndex = boundedFocused,
+                    activeStreamId = currentActiveStreamId(),
                     isLoading = false,
                     isRefreshing = cacheIsStale
                 )
+                persistLiveSelection(categoryId = catId, focusedIndex = boundedFocused)
                 // Emit to combine so the collector applies correct names once _serverCats arrives.
                 _rawChannels.value = cachedChannels
                 // Cap initial EPG at 40 channels — onVisibleChannelsChanged handles the rest
-                loadEpgForChannels(filtered.take(40))
+                beginEpgCoverage(filtered)
+                refreshXmltvInBackground(cachedChannels)
             }
 
             // Always fetch category names — lightweight call, ensures combine has real names
@@ -168,29 +278,36 @@ class LiveTvViewModel @Inject constructor(
                     _rawChannels.value = freshChannels
                     // Preserve user's current category when refreshing stale cache
                     val categories = buildCategoryList(freshChannels, hiddenIds, usFirst, _serverCats.value)
-                    val requestedCat = normalizeCategoryId(_uiState.value.selectedCategoryId)
+                    val requestedCat = normalizeCategoryId(savedStateHandle[KEY_SELECTED_CATEGORY_ID] ?: _uiState.value.selectedCategoryId)
                     val catId = when {
                         requestedCat.isBlank() -> "ALL"
                         requestedCat == "ALL" -> "ALL"
                         categories.any { normalizeCategoryId(it.categoryId) == requestedCat } -> requestedCat
                         else -> "ALL"
                     }
-                    val filtered = if (catId == "ALL") freshChannels
-                                   else freshChannels.filter { categoryMatches(it.categoryId, catId) }
+                    val filtered = filterChannelsForCategory(
+                        freshChannels,
+                        catId,
+                        _uiState.value.favoriteChannelIds
+                    )
                     val boundedFocused = if (filtered.isEmpty()) 0
-                        else _uiState.value.focusedChannelIndex.coerceIn(0, filtered.lastIndex)
+                        else (savedStateHandle[KEY_FOCUSED_CHANNEL_INDEX] ?: _uiState.value.focusedChannelIndex)
+                            .coerceIn(0, filtered.lastIndex)
                     _uiState.value = _uiState.value.copy(
                         categories = categories,
                         selectedCategoryId = catId,
                         channels = freshChannels,
                         filteredChannels = filtered,
                         focusedChannelIndex = boundedFocused,
+                        activeStreamId = currentActiveStreamId(),
                         isLoading = false,
                         isRefreshing = false
                     )
+                    persistLiveSelection(categoryId = catId, focusedIndex = boundedFocused)
                     epgJob?.cancel()
                     // Cap fresh-network EPG load to first 40 channels; viewport scroll handles rest
-                    loadEpgForChannels(filtered.take(40))
+                    beginEpgCoverage(filtered)
+                    refreshXmltvInBackground(freshChannels)
                 }
             } catch (e: Exception) {
                 Timber.e(e, "Failed to fetch live channels from network")
@@ -226,7 +343,18 @@ class LiveTvViewModel @Inject constructor(
             }
             .distinctBy { normalizeCategoryId(it.categoryId) }
         val allCat = XtreamCategory("ALL", "All Channels", 0)
-        return listOf(allCat) + sortCategories(rawCategories, hiddenIds, usFirst)
+        return listOf(allCat, MY_CHANNELS_CATEGORY) +
+            sortCategories(rawCategories, hiddenIds, usFirst)
+    }
+
+    private fun filterChannelsForCategory(
+        channels: List<XtreamChannel>,
+        categoryId: String,
+        favoriteIds: Set<Int>
+    ): List<XtreamChannel> = when (categoryId) {
+        "ALL" -> channels
+        MY_CHANNELS_CATEGORY_ID -> channels.filter { it.streamId in favoriteIds }
+        else -> channels.filter { categoryMatches(it.categoryId, categoryId) }
     }
 
     fun selectCategory(categoryId: String) {
@@ -238,27 +366,31 @@ class LiveTvViewModel @Inject constructor(
             state.categories.any { normalizeCategoryId(it.categoryId) == requestedCategoryId } -> requestedCategoryId
             else -> "ALL"
         }
-        val filtered = if (activeCategoryId == "ALL") state.channels
-                       else state.channels.filter { categoryMatches(it.categoryId, activeCategoryId) }
+        val filtered = filterChannelsForCategory(
+            state.channels,
+            activeCategoryId,
+            state.favoriteChannelIds
+        )
         _uiState.value = state.copy(
             selectedCategoryId = activeCategoryId,
             filteredChannels = filtered,
             focusedChannelIndex = 0,
             epgData = emptyMap()
         )
+        persistLiveSelection(categoryId = activeCategoryId, focusedIndex = 0)
         epgJob?.cancel()
         // Cap initial EPG load to 40 channels — prevents sending 500+ concurrent requests
         // when switching to a large category. onVisibleChannelsChanged() handles the rest
         // incrementally as the user scrolls, keeping the server load manageable.
-        epgJob = viewModelScope.launch { loadEpgForChannels(filtered.take(40)) }
+        beginEpgCoverage(filtered)
     }
 
     fun onVisibleChannelsChanged(firstVisible: Int, lastVisible: Int) {
         val state = _uiState.value
         val channels = state.filteredChannels
         if (channels.isEmpty()) return
-        val from = (firstVisible - 5).coerceAtLeast(0)
-        val to   = (lastVisible  + 5).coerceAtMost(channels.size - 1)
+        val from = (firstVisible - 18).coerceAtLeast(0)
+        val to   = (lastVisible  + 18).coerceAtMost(channels.size - 1)
         val viewportChannels = channels.subList(from, to + 1)
         // Only fetch EPG for channels not already in the map
         val missing = viewportChannels.filter { !state.epgData.containsKey(it.streamId) }
@@ -266,10 +398,13 @@ class LiveTvViewModel @Inject constructor(
         viewportEpgJob?.cancel()
         viewportEpgJob = viewModelScope.launch {
             try {
-                val ids = missing.map { it.streamId }
-                val epgMap = xtreamRepository.batchShortEpg(ids, limit = 2)
+                val epgMap = loadEpgMap(missing)
                 val cur = _uiState.value
-                _uiState.value = cur.copy(epgData = cur.epgData + epgMap)
+                val currentIds = cur.filteredChannels.asSequence().map { it.streamId }.toSet()
+                val alignedEpg = epgMap.filterKeys { it in currentIds }
+                if (alignedEpg.isNotEmpty()) {
+                    _uiState.value = cur.copy(epgData = cur.epgData + alignedEpg)
+                }
             } catch (e: Exception) {
                 Timber.w("Viewport EPG load failed: ${e.message}")
             }
@@ -279,41 +414,229 @@ class LiveTvViewModel @Inject constructor(
     private suspend fun loadEpgForChannels(channels: List<XtreamChannel>) {
         try {
             val existing = _uiState.value.epgData.keys
-            val ids = channels.map { it.streamId }.filterNot { it in existing }
-            if (ids.isEmpty()) return
-            val epgMap = xtreamRepository.batchShortEpg(ids, limit = 2)
+            val missing = channels.filterNot { it.streamId in existing }
+            if (missing.isEmpty()) return
+            val epgMap = loadEpgMap(missing)
             val current = _uiState.value
-            _uiState.value = current.copy(epgData = current.epgData + epgMap)
+            val currentIds = current.filteredChannels.asSequence().map { it.streamId }.toSet()
+            val alignedEpg = epgMap.filterKeys { it in currentIds }
+            if (alignedEpg.isNotEmpty()) {
+                _uiState.value = current.copy(epgData = current.epgData + alignedEpg)
+            }
         } catch (e: Exception) {
             Timber.w("EPG batch load failed: ${e.message}")
+        }
+    }
+
+    private fun beginEpgCoverage(channels: List<XtreamChannel>) {
+        epgJob?.cancel()
+        backgroundEpgJob?.cancel()
+        epgJob = viewModelScope.launch { loadEpgForChannels(channels.take(90)) }
+        backgroundEpgJob = viewModelScope.launch {
+            channels.drop(90).take(1_200).chunked(40).forEach { chunk ->
+                loadEpgForChannels(chunk)
+                delay(300L)
+            }
+        }
+    }
+
+    private suspend fun loadEpgMap(
+        channels: List<XtreamChannel>
+    ): Map<Int, List<XtreamEpgProgram>> = withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val windowStart = now - 30 * 60_000L
+        val windowEnd = now + 8 * 3_600_000L
+        val roomMap = mutableMapOf<Int, List<XtreamEpgProgram>>()
+        val apiIds = mutableListOf<Int>()
+
+        val unmatched = mutableListOf<XtreamChannel>()
+        channels.forEach { channel ->
+            val epgId = channel.epgChannelId
+            var roomPrograms = if (epgId.isNullOrBlank()) {
+                emptyList()
+            } else {
+                epgProgramDao.getProgramsForWindow(epgId, windowStart, windowEnd)
+            }
+            if (roomPrograms.isEmpty() && !epgId.isNullOrBlank()) {
+                for (candidate in fuzzyEpgIds(epgId)) {
+                    roomPrograms = epgProgramDao.getProgramsForWindow(candidate, windowStart, windowEnd)
+                    if (roomPrograms.isNotEmpty()) break
+                }
+            }
+            if (roomPrograms.isNotEmpty()) {
+                roomMap[channel.streamId] = xtreamRepository.alignEpgListing(
+                    roomPrograms.take(8).map { it.toXtreamProgram() }
+                )
+            } else {
+                unmatched += channel
+            }
+        }
+
+        // Module 3.1 — sanitised + Levenshtein name match for channels the id passes missed.
+        if (unmatched.isNotEmpty()) {
+            val distinctIds = epgProgramDao.getDistinctChannelIds()
+            if (distinctIds.isNotEmpty()) {
+                val index = com.dylandos.iptv.ultimate.data.network.EpgChannelMatcher.SanitizedIndex(distinctIds)
+                if (!index.isEmpty) {
+                    val iterator = unmatched.iterator()
+                    while (iterator.hasNext()) {
+                        val channel = iterator.next()
+                        val matchId = channel.epgChannelId
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { index.exact(it) ?: index.closest(it) }
+                            ?: index.exact(channel.name)
+                            ?: index.closest(channel.name)
+                        if (matchId != null) {
+                            val programs = epgProgramDao.getProgramsForWindow(matchId, windowStart, windowEnd)
+                            if (programs.isNotEmpty()) {
+                                roomMap[channel.streamId] = xtreamRepository.alignEpgListing(
+                                    programs.take(8).map { it.toXtreamProgram() }
+                                )
+                                iterator.remove()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unmatched.forEach { apiIds += it.streamId }
+
+        roomMap + if (apiIds.isEmpty()) emptyMap()
+        else xtreamRepository.batchShortEpg(apiIds, limit = 6)
+    }
+
+    private fun refreshXmltvInBackground(channels: List<XtreamChannel>) {
+        if (xmltvRefreshJob?.isActive == true || channels.isEmpty()) return
+        xmltvRefreshJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val lastFetch = context.dataStore.data.first()[GuideViewModel.KEY_XMLTV_LAST_FETCH_MS] ?: 0L
+            if (epgProgramDao.count() > 1_000 && now - lastFetch < 4 * 3_600_000L) return@launch
+
+            xtreamRepository.refreshProviderTimezone()
+            val acceptedIds = channels.mapNotNull {
+                it.epgChannelId?.takeIf(String::isNotBlank)
+            }.toSet()
+            val providerParsed = xtreamRepository.fetchXmltvEpg(acceptedIds)
+            val prefs = context.dataStore.data.first()
+            val thirdPartyEnabled = prefs[GuideViewModel.KEY_EPG_THIRD_PARTY_ENABLED] ?: true
+            var storedPrograms = 0
+            var clearedCurrentGuide = false
+
+            suspend fun storeFreshPrograms(parsed: XmltvParser.ParseResult) {
+                if (parsed.programs.isEmpty() && parsed.aliasToCanonical.isEmpty()) return
+                if (!clearedCurrentGuide) {
+                    epgProgramDao.deleteAll()
+                    epgChannelAliasDao.deleteAll()
+                    clearedCurrentGuide = true
+                }
+                if (parsed.programs.isNotEmpty()) {
+                    epgProgramDao.insertAll(parsed.programs)
+                    storedPrograms += parsed.programs.size
+                }
+                if (parsed.aliasToCanonical.isNotEmpty()) {
+                    epgChannelAliasDao.insertAll(
+                        parsed.aliasToCanonical.map { (alias, canonical) ->
+                            EpgChannelAliasEntity(alias = alias, canonicalChannelId = canonical)
+                        }
+                    )
+                }
+            }
+
+            storeFreshPrograms(providerParsed)
+            if (thirdPartyEnabled) {
+                var remainingExternalBudget = 180_000
+                EpgSourceDefaults.parseUrlBlock(prefs[GuideViewModel.KEY_EPG_THIRD_PARTY_URL]).forEach { url ->
+                    if (remainingExternalBudget <= 0) return@forEach
+                    val limit = minOf(EpgSourceDefaults.maxProgramsFor(url), remainingExternalBudget)
+                    val externalParsed = xtreamRepository.fetchExternalXmltvEpg(url, maxPrograms = limit)
+                    remainingExternalBudget -= externalParsed.programs.size
+                    storeFreshPrograms(externalParsed)
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            if (storedPrograms > 0) {
+                context.dataStore.edit {
+                    it[GuideViewModel.KEY_XMLTV_LAST_FETCH_MS] = System.currentTimeMillis()
+                }
+                val visible = _uiState.value.filteredChannels
+                _uiState.update { it.copy(epgData = emptyMap()) }
+                beginEpgCoverage(visible)
+            }
+        }
+    }
+
+    private fun fuzzyEpgIds(epgId: String): List<String> {
+        val lower = epgId.lowercase()
+        val stem = lower.substringBefore(".").replace(" ", "")
+        return listOf(
+            lower,
+            stem,
+            "$stem.us",
+            "$stem.uk",
+            lower.replace(" ", ""),
+            lower.replace(" ", "_")
+        ).distinct()
+    }
+
+    fun toggleFavoriteChannel(channel: XtreamChannel) {
+        viewModelScope.launch {
+            if (channel.streamId in _uiState.value.favoriteChannelIds) {
+                favoriteDao.deleteByStreamId(channel.streamId, "live")
+            } else {
+                favoriteDao.insert(
+                    FavoriteEntity(channel.streamId, "live", System.currentTimeMillis())
+                )
+            }
+        }
+    }
+
+    fun hideLiveCategory(categoryId: String) {
+        if (categoryId == "ALL" || categoryId == MY_CHANNELS_CATEGORY_ID) return
+        selectCategory("ALL")
+        viewModelScope.launch {
+            xtreamRepository.toggleCategoryVisibility(CategoryContentType.LIVE, categoryId)
         }
     }
 
     fun zapUp() {
         val state = _uiState.value
         if (state.filteredChannels.isEmpty()) return
-        val newIndex = if (state.focusedChannelIndex <= 0)
-            state.filteredChannels.size - 1 else state.focusedChannelIndex - 1
+        val n = state.filteredChannels.size
+        // Apply immediately to UI so the highlight tracks the finger, but coalesce
+        // the StateFlow + scroll call behind a 220ms debounce to prevent coroutine storms.
+        val newIndex = if (state.focusedChannelIndex <= 0) n - 1 else state.focusedChannelIndex - 1
         _uiState.value = state.copy(focusedChannelIndex = newIndex)
+        zapJob?.cancel()
+        zapJob = viewModelScope.launch {
+            delay(zapDebounceMs)
+            persistLiveSelection(focusedIndex = _uiState.value.focusedChannelIndex)
+        }
     }
 
     fun zapDown() {
         val state = _uiState.value
         if (state.filteredChannels.isEmpty()) return
-        val newIndex = if (state.focusedChannelIndex >= state.filteredChannels.size - 1)
-            0 else state.focusedChannelIndex + 1
+        val n = state.filteredChannels.size
+        val newIndex = if (state.focusedChannelIndex >= n - 1) 0 else state.focusedChannelIndex + 1
         _uiState.value = state.copy(focusedChannelIndex = newIndex)
+        zapJob?.cancel()
+        zapJob = viewModelScope.launch {
+            delay(zapDebounceMs)
+            persistLiveSelection(focusedIndex = _uiState.value.focusedChannelIndex)
+        }
     }
 
     fun setFocusedChannel(index: Int) {
         val state = _uiState.value
         if (state.filteredChannels.isEmpty()) {
             _uiState.value = state.copy(focusedChannelIndex = 0)
+            persistLiveSelection(focusedIndex = 0)
             return
         }
-        _uiState.value = state.copy(
-            focusedChannelIndex = index.coerceIn(0, state.filteredChannels.lastIndex)
-        )
+        val bounded = index.coerceIn(0, state.filteredChannels.lastIndex)
+        _uiState.value = state.copy(focusedChannelIndex = bounded)
+        persistLiveSelection(focusedIndex = bounded)
     }
 
     /**
@@ -322,9 +645,42 @@ class LiveTvViewModel @Inject constructor(
      */
     fun setActiveChannel(index: Int) {
         val state = _uiState.value
+        if (state.filteredChannels.isEmpty()) return
+        val bounded = index.coerceIn(0, state.filteredChannels.lastIndex)
         xtreamRepository.liveChannelList  = state.filteredChannels
-        xtreamRepository.liveChannelIndex = index
+        xtreamRepository.liveChannelIndex = bounded
+        _uiState.value = state.copy(
+            focusedChannelIndex = bounded,
+            activeStreamId = state.filteredChannels[bounded].streamId
+        )
+        persistLiveSelection(focusedIndex = bounded)
     }
+
+    /** Keep Live TV focus in sync with channels selected/zapped inside PlayerScreen. */
+    fun syncFocusedChannelFromPlayback() {
+        val state = _uiState.value
+        if (state.filteredChannels.isEmpty()) return
+        val activeStreamId = xtreamRepository
+            .liveChannelList
+            .getOrNull(xtreamRepository.liveChannelIndex)
+            ?.streamId
+            ?: return
+        val idx = state.filteredChannels.indexOfFirst { it.streamId == activeStreamId }
+        if (idx >= 0 && idx != state.focusedChannelIndex) {
+            _uiState.value = state.copy(
+                focusedChannelIndex = idx,
+                activeStreamId = activeStreamId
+            )
+            persistLiveSelection(focusedIndex = idx)
+        } else if (state.activeStreamId != activeStreamId) {
+            _uiState.value = state.copy(activeStreamId = activeStreamId)
+        }
+    }
+
+    private fun currentActiveStreamId(): Int? =
+        xtreamRepository.liveChannelList
+            .getOrNull(xtreamRepository.liveChannelIndex)
+            ?.streamId
 
     // ── Channel Number Jump ───────────────────────────────────────────────────
 
@@ -363,8 +719,43 @@ class LiveTvViewModel @Inject constructor(
         }
         if (targetIdx >= 0) {
             _uiState.value = state.copy(focusedChannelIndex = targetIdx)
+            persistLiveSelection(focusedIndex = targetIdx)
             Timber.d("Channel jump: typed $num → index $targetIdx (ch ${state.filteredChannels[targetIdx].num})")
         }
+    }
+
+    fun onChannelListScrollChanged(firstVisibleItemIndex: Int, firstVisibleItemScrollOffset: Int) {
+        val state = _uiState.value
+        if (state.channelListFirstVisibleIndex == firstVisibleItemIndex &&
+            state.channelListFirstVisibleOffset == firstVisibleItemScrollOffset
+        ) return
+        _uiState.value = state.copy(
+            channelListFirstVisibleIndex = firstVisibleItemIndex,
+            channelListFirstVisibleOffset = firstVisibleItemScrollOffset
+        )
+        savedStateHandle[KEY_CHANNEL_LIST_INDEX] = firstVisibleItemIndex
+        savedStateHandle[KEY_CHANNEL_LIST_OFFSET] = firstVisibleItemScrollOffset
+    }
+
+    fun onCategoryListScrollChanged(firstVisibleItemIndex: Int, firstVisibleItemScrollOffset: Int) {
+        val state = _uiState.value
+        if (state.categoryListFirstVisibleIndex == firstVisibleItemIndex &&
+            state.categoryListFirstVisibleOffset == firstVisibleItemScrollOffset
+        ) return
+        _uiState.value = state.copy(
+            categoryListFirstVisibleIndex = firstVisibleItemIndex,
+            categoryListFirstVisibleOffset = firstVisibleItemScrollOffset
+        )
+        savedStateHandle[KEY_CATEGORY_LIST_INDEX] = firstVisibleItemIndex
+        savedStateHandle[KEY_CATEGORY_LIST_OFFSET] = firstVisibleItemScrollOffset
+    }
+
+    private fun persistLiveSelection(
+        categoryId: String = _uiState.value.selectedCategoryId,
+        focusedIndex: Int = _uiState.value.focusedChannelIndex
+    ) {
+        savedStateHandle[KEY_SELECTED_CATEGORY_ID] = categoryId
+        savedStateHandle[KEY_FOCUSED_CHANNEL_INDEX] = focusedIndex
     }
 }
 
@@ -374,7 +765,13 @@ data class LiveTvUiState(
     val channels: List<XtreamChannel> = emptyList(),
     val filteredChannels: List<XtreamChannel> = emptyList(),
     val epgData: Map<Int, List<XtreamEpgProgram>> = emptyMap(),
+    val favoriteChannelIds: Set<Int> = emptySet(),
+    val activeStreamId: Int? = null,
     val focusedChannelIndex: Int = 0,
+    val channelListFirstVisibleIndex: Int = 0,
+    val channelListFirstVisibleOffset: Int = 0,
+    val categoryListFirstVisibleIndex: Int = 0,
+    val categoryListFirstVisibleOffset: Int = 0,
     val isLoading: Boolean = false,
     val isRefreshing: Boolean = false,  // true when Room cache is showing but network refresh is running
     val error: String? = null,
@@ -382,6 +779,21 @@ data class LiveTvUiState(
     val channelNumberInput: String = "",
     /** True while the user is typing a channel number (overlay visible). */
     val showChannelJumpOverlay: Boolean = false
+)
+
+private fun EpgProgramEntity.toXtreamProgram() = XtreamEpgProgram(
+    id = id.toString(),
+    epgId = channelId,
+    title = title,
+    lang = null,
+    start = "",
+    end = "",
+    description = description,
+    channelId = channelId,
+    startTimestamp = startTime / 1000L,
+    stopTimestamp = endTime / 1000L,
+    nowPlaying = 0,
+    hasArchive = 0
 )
 
 // ── Extension helpers ─────────────────────────────────────────────────────────

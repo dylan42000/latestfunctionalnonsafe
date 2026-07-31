@@ -7,6 +7,7 @@ import {
   Play,
   ChevronDown,
   Tv,
+  RefreshCw,
 } from 'lucide-react';
 import { FixedSizeList, ListChildComponentProps } from 'react-window';
 import { XtreamChannel, XtreamCategory } from '../types/xtream';
@@ -16,9 +17,7 @@ import { RecordingButton } from '../components/RecordingButton';
 import { useLogoUrl } from '../services/logoCache';
 import { getNowPlaying } from '../services/xmltvEpg';
 import { AppSettings } from '../types/settings';
-
-const normalizeEpgKey = (value: string | number | null | undefined): string =>
-  String(value ?? '').trim().toLowerCase();
+import { useChannelEpg } from '../hooks/useChannelEpg';
 
 type LiveTvView = 'split' | 'epg';
 
@@ -29,6 +28,11 @@ interface LiveTVPageProps {
   activeChannel: XtreamChannel | null;
   favorites: string[];
   settings: AppSettings;
+  activeCategoryId?: string | null;
+  isCategoryLoading?: boolean;
+  catalogStale?: boolean;
+  onCategoryChange?: (categoryId: string) => void;
+  onRefreshCategory?: (categoryId: string) => void;
   onChannelSelect: (channel: XtreamChannel) => void;
   onToggleFavorite: (id: string) => void;
   channelJump: {
@@ -42,22 +46,13 @@ const ChannelRow: React.FC<{
   channel: XtreamChannel;
   isActive: boolean;
   isFavorite: boolean;
-  epgData: EPGData | null;
+  getProgramsForChannel: (channel: XtreamChannel) => EPGProgram[];
   onSelect: () => void;
   onToggleFav: () => void;
-}> = ({ channel, isActive, isFavorite, epgData, onSelect, onToggleFav }) => {
+}> = ({ channel, isActive, isFavorite, getProgramsForChannel, onSelect, onToggleFav }) => {
   const logoUrl = useLogoUrl(channel.stream_icon || '');
   const [logoFailed, setLogoFailed] = useState(false);
-  const channelId = String(channel.epg_channel_id || channel.stream_id);
-  let channelPrograms = epgData?.programs?.[channelId] ?? epgData?.programs?.[channel.name] ?? [];
-  if (channelPrograms.length === 0 && epgData?.channels) {
-    const epgCh = Object.values(epgData.channels).find(
-      (c) => c.displayName?.trim().toLowerCase() === channel.name?.trim().toLowerCase()
-    );
-    if (epgCh && epgData.programs[epgCh.id]) {
-      channelPrograms = epgData.programs[epgCh.id];
-    }
-  }
+  const channelPrograms = getProgramsForChannel(channel);
   const nowPlaying = channelPrograms.length > 0 ? getNowPlaying(channelPrograms) : null;
 
   return (
@@ -140,7 +135,7 @@ interface VChannelRowData {
   channels: XtreamChannel[];
   activeId: number | string | undefined;
   favorites: string[];
-  epgData: EPGData | null;
+  getProgramsForChannel: (channel: XtreamChannel) => EPGProgram[];
   onSelect: (ch: XtreamChannel) => void;
   onToggleFav: (id: string) => void;
 }
@@ -153,7 +148,7 @@ const VChannelRow = React.memo(({ index, style, data }: ListChildComponentProps<
         channel={ch}
         isActive={data.activeId === ch.stream_id}
         isFavorite={data.favorites.includes(String(ch.stream_id))}
-        epgData={data.epgData}
+        getProgramsForChannel={data.getProgramsForChannel}
         onSelect={() => data.onSelect(ch)}
         onToggleFav={() => data.onToggleFav(String(ch.stream_id))}
       />
@@ -168,16 +163,41 @@ export const LiveTVPage: React.FC<LiveTVPageProps> = ({
   activeChannel,
   favorites,
   settings,
+  activeCategoryId = null,
+  isCategoryLoading = false,
+  catalogStale = false,
+  onCategoryChange,
+  onRefreshCategory,
   onChannelSelect,
   onToggleFavorite,
   channelJump,
 }) => {
   const [view, setView] = useState<LiveTvView>('split');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(activeCategoryId);
   const [showCategories, setShowCategories] = useState(false);
   const listContainerRef = useRef<HTMLDivElement>(null);
   const [listHeight, setListHeight] = useState(600);
+
+  useEffect(() => {
+    if (activeCategoryId && activeCategoryId !== selectedCategoryId) {
+      setSelectedCategoryId(activeCategoryId);
+    }
+  }, [activeCategoryId, selectedCategoryId]);
+
+  useEffect(() => {
+    if (!selectedCategoryId && categories[0]?.category_id) {
+      const first = String(categories[0].category_id);
+      setSelectedCategoryId(first);
+      onCategoryChange?.(first);
+    }
+  }, [categories, selectedCategoryId, onCategoryChange]);
+
+  const selectCategory = useCallback((categoryId: string) => {
+    setSelectedCategoryId(categoryId);
+    setShowCategories(false);
+    onCategoryChange?.(categoryId);
+  }, [onCategoryChange]);
 
   useEffect(() => {
     const el = listContainerRef.current;
@@ -191,58 +211,23 @@ export const LiveTVPage: React.FC<LiveTVPageProps> = ({
 
   const filteredChannels = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
+    // Category already loaded server-side — only filter by search within window
     return channels.filter(ch => {
-      // Normalize both sides to string — Xtream API sometimes returns category_id as a number
-      if (selectedCategoryId && String(ch.category_id) !== String(selectedCategoryId)) return false;
       if (q && !ch.name?.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [channels, selectedCategoryId, searchQuery]);
+  }, [channels, searchQuery]);
 
   const selectedCategory = useMemo(
     () => categories.find(c => c.category_id === selectedCategoryId),
     [categories, selectedCategoryId]
   );
 
-  const epgProgramLookup = useMemo(() => {
-    const lookup = new Map<string, EPGProgram[]>();
-
-    if (!epgData) {
-      return lookup;
-    }
-
-    for (const [channelId, programs] of Object.entries(epgData.programs)) {
-      const normalizedId = normalizeEpgKey(channelId);
-      if (normalizedId) {
-        lookup.set(normalizedId, programs);
-      }
-
-      const displayName = epgData.channels[channelId]?.displayName;
-      const normalizedName = normalizeEpgKey(displayName);
-      if (normalizedName && !lookup.has(normalizedName)) {
-        lookup.set(normalizedName, programs);
-      }
-    }
-
-    return lookup;
-  }, [epgData]);
-
-  const getProgramsForChannel = useCallback((channel: XtreamChannel) => {
-    const keys = [
-      normalizeEpgKey(channel.epg_channel_id),
-      normalizeEpgKey(channel.stream_id),
-      normalizeEpgKey(channel.name),
-    ].filter(Boolean);
-
-    for (const key of keys) {
-      const programs = epgProgramLookup.get(key);
-      if (programs?.length) {
-        return programs;
-      }
-    }
-
-    return [] as EPGProgram[];
-  }, [epgProgramLookup]);
+  const { getProgramsForChannel, matchStats } = useChannelEpg(
+    epgData,
+    filteredChannels,
+    settings.epgEnabled !== false
+  );
 
   const handleChannelSelect = useCallback(
     (channel: XtreamChannel) => {
@@ -256,10 +241,10 @@ export const LiveTVPage: React.FC<LiveTVPageProps> = ({
     channels: filteredChannels,
     activeId: activeChannel?.stream_id,
     favorites,
-    epgData,
+    getProgramsForChannel,
     onSelect: handleChannelSelect,
     onToggleFav: onToggleFavorite,
-  }), [filteredChannels, activeChannel?.stream_id, favorites, epgData, handleChannelSelect, onToggleFavorite]);
+  }), [filteredChannels, activeChannel?.stream_id, favorites, getProgramsForChannel, handleChannelSelect, onToggleFavorite]);
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
@@ -267,6 +252,24 @@ export const LiveTVPage: React.FC<LiveTVPageProps> = ({
       <div className="flex items-center gap-3 px-4 py-3 border-b border-white/[0.06]">
         <h2 className="text-white font-semibold text-lg">Live TV</h2>
         <span className="text-white/30 text-xs">{filteredChannels.length} channels</span>
+        {catalogStale && selectedCategoryId && (
+          <button
+            onClick={() => onRefreshCategory?.(selectedCategoryId)}
+            disabled={isCategoryLoading}
+            className="flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-medium
+              border border-amber-500/30 bg-amber-500/10 text-amber-300
+              hover:bg-amber-500/20 disabled:opacity-50 transition-colors"
+            title="Category cache is stale — refresh from server"
+          >
+            <RefreshCw size={10} className={isCategoryLoading ? 'animate-spin' : ''} />
+            Stale · Refresh
+          </button>
+        )}
+        {settings.epgEnabled !== false && (
+          <span className="text-white/25 text-[10px]">
+            Guide sample {matchStats.withGuide}/{matchStats.sample}
+          </span>
+        )}
 
         <div className="flex-1" />
 
@@ -326,28 +329,21 @@ export const LiveTVPage: React.FC<LiveTVPageProps> = ({
                     bg-white/[0.04] border border-white/[0.06] rounded-xl text-sm"
                 >
                   <span className={selectedCategory ? 'text-white' : 'text-white/40'}>
-                    {selectedCategory?.category_name || 'All Categories'}
+                    {selectedCategory?.category_name || 'Select category'}
+                    {isCategoryLoading ? '…' : ''}
                   </span>
                   <ChevronDown size={14} className="text-white/30" />
                 </button>
                 {showCategories && (
                   <div className="absolute z-50 top-full mt-1 left-0 right-0 max-h-60 overflow-y-auto
                     bg-[#12121e] border border-white/10 rounded-xl shadow-2xl">
-                    <button
-                      onClick={() => { setSelectedCategoryId(null); setShowCategories(false); }}
-                      className="w-full text-left px-3 py-2 text-sm text-white/60 hover:bg-white/[0.04]"
-                    >
-                      All Categories
-                    </button>
                     {categories.map(cat => (
                       <button
                         key={cat.category_id}
-                        onClick={() => {
-                          setSelectedCategoryId(String(cat.category_id));
-                          setShowCategories(false);
-                        }}
-                        className="w-full text-left px-3 py-2 text-sm hover:bg-white/[0.04]"
-                        style={{ color: String(selectedCategoryId) === String(cat.category_id) ? 'var(--accent)' : 'rgba(255,255,255,0.6)' }}
+                        onClick={() => selectCategory(String(cat.category_id))}
+                        className={`w-full text-left px-3 py-2 text-sm hover:bg-white/[0.04] ${
+                          String(selectedCategoryId) === String(cat.category_id) ? 'text-cyan-400' : 'text-white/60'
+                        }`}
                       >
                         {cat.category_name}
                       </button>

@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import android.os.Looper
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
 import androidx.work.WorkManager
@@ -15,8 +16,8 @@ import coil.memory.MemoryCache
 import coil.request.ErrorResult
 import coil.request.ImageRequest
 import com.dylandos.iptv.ultimate.data.util.AppStartupProfiler
+import com.dylandos.iptv.ultimate.data.util.FieldTelemetry
 import com.dylandos.iptv.ultimate.data.util.MemoryBudgetManager
-import com.dylandos.iptv.ultimate.player.MpvEngineFactory
 import com.dylandos.iptv.ultimate.workers.WatchHistoryPruneWorker
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
@@ -41,8 +42,8 @@ class DylandosApp : Application(), Configuration.Provider, ImageLoaderFactory {
 
     @Inject lateinit var workerFactory: HiltWorkerFactory
     @Inject lateinit var memoryBudgetManager: MemoryBudgetManager
-    @Inject lateinit var mpvEngineFactory: MpvEngineFactory
     @Inject lateinit var startupProfiler: AppStartupProfiler
+    @Inject lateinit var fieldTelemetry: FieldTelemetry
     // Injected so Coil uses the same OkHttp 5 client that already works for all API calls.
     // Without this, Coil 2.7.0 tries to instantiate its own OkHttpClient using OkHttp 5
     // alpha APIs which have breaking changes from OkHttp 4.x (MediaType.parse() removed,
@@ -61,17 +62,18 @@ class DylandosApp : Application(), Configuration.Provider, ImageLoaderFactory {
             Timber.plant(Timber.DebugTree())
         }
 
-        // Global last-resort crash handler: logs to crash_log.txt then lets system handle it.
+        // Global last-resort crash handler: anonymized telemetry + crash_log.txt, then system default.
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        val mainThread = Looper.getMainLooper().thread
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             Timber.e(throwable, "Uncaught exception on thread ${thread.name}")
-            try {
-                val crashLog = java.io.File(filesDir, "crash_log.txt")
-                crashLog.appendText(
-                    "${System.currentTimeMillis()}: ${throwable.javaClass.simpleName}: ${throwable.message}\n"
-                )
-            } catch (_: Exception) {}
-            defaultHandler?.uncaughtException(thread, throwable)
+            runCatching { fieldTelemetry.recordCrash(thread.name, throwable) }
+
+            // Keep the app alive when a background thread crashes.
+            // Main-thread crashes still delegate to the Android default handler.
+            if (thread == mainThread) {
+                defaultHandler?.uncaughtException(thread, throwable)
+            }
         }
 
         Timber.d("DYLANDOS IPTV ULTIMATE starting...")
@@ -94,17 +96,6 @@ class DylandosApp : Application(), Configuration.Provider, ImageLoaderFactory {
         initCoil()
         startupProfiler.recordMilestone("coil_ready")
 
-        // MPV: write mpv.conf and input.conf to filesDir so the native library can
-        // find them at first launch. Must run on IO — writes files to disk.
-        applicationScope.launch(Dispatchers.IO) {
-            runCatching {
-                mpvEngineFactory.initialize()
-                Timber.d("MPV engine factory initialized")
-            }.onFailure { e ->
-                Timber.e(e, "MPV engine factory initialization failed")
-            }
-        }
-
         // WorkManager is initialized manually because Startup provider is removed in manifest.
         initializeWorkManagerSafely()
         startupProfiler.recordMilestone("work_manager_ready")
@@ -124,9 +115,20 @@ class DylandosApp : Application(), Configuration.Provider, ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
         val budget = memoryBudgetManager.budget
 
+        // Cap concurrent Coil downloads so a 5-column poster grid cannot stampede
+        // OkHttp / Firestick RAM while scrolling. Shared app client stays unlimited.
+        val coilClient = okHttpClient.newBuilder()
+            .dispatcher(
+                okhttp3.Dispatcher().apply {
+                    maxRequests = 6
+                    maxRequestsPerHost = 3
+                }
+            )
+            .build()
+
         return ImageLoader.Builder(this)
-            // Force Coil to use the app's shared OkHttp instance.
-            .callFactory { okHttpClient }
+            // Force Coil to use a concurrency-capped OkHttp instance.
+            .callFactory { coilClient }
             .memoryCache {
                 MemoryCache.Builder(this)
                     // Sized in absolute bytes from the budget rather than a fixed %.
@@ -140,8 +142,18 @@ class DylandosApp : Application(), Configuration.Provider, ImageLoaderFactory {
                     .build()
             }
             // FireOS compatibility: software bitmaps are more stable under heavy
-            // video memory pressure from LibVLC/MPV playback.
+            // video memory pressure from LibVLC/Media3 playback.
             .allowHardware(false)
+            .fetcherDispatcher(
+                kotlinx.coroutines.Dispatchers.IO.limitedParallelism(
+                    if (budget.isLowEndDevice) 3 else 6
+                )
+            )
+            .decoderDispatcher(
+                kotlinx.coroutines.Dispatchers.Default.limitedParallelism(
+                    if (budget.isLowEndDevice) 2 else 4
+                )
+            )
             // Skip cache headers — IPTV logo servers often send no-cache headers.
             .respectCacheHeaders(false)
             // Log every failed image load to Logcat so we can diagnose broken URLs.

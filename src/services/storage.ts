@@ -53,6 +53,8 @@ export const saveSettings = async (settings: AppSettings): Promise<void> => {
         startWithWindows: settings.startWithWindows,
         confirmOnExit: settings.confirmOnExit,
         osdTimeoutMs: settings.osdTimeoutMs,
+        opaqueWindow: settings.opaqueWindow === true,
+        preferredEngine: settings.preferredEngine,
       });
     } catch (err) {
       console.warn('[storage] Failed to sync settings to main process:', err);
@@ -136,6 +138,38 @@ export const toggleFavorite = (key: string): boolean => {
 
 export const isFavorite = (key: string): boolean => {
   return loadFavorites().includes(key);
+};
+
+// ── Last channel (zap recall) ───────────────────────────────────────────────
+
+export interface LastChannelRef {
+  streamId: string;
+  name: string;
+  previousStreamId?: string | null;
+  updatedAt: number;
+}
+
+export const loadLastChannel = (): LastChannelRef | null => {
+  return safeGet<LastChannelRef | null>('lastChannel', null);
+};
+
+export const saveLastChannel = (ref: LastChannelRef): void => {
+  safeSet('lastChannel', ref);
+};
+
+/** Record a channel zap and return the previous stream id (for Back). */
+export const pushLastChannel = (streamId: string, name: string): string | null => {
+  const prev = loadLastChannel();
+  const previousStreamId = prev?.streamId && prev.streamId !== String(streamId)
+    ? prev.streamId
+    : prev?.previousStreamId ?? null;
+  saveLastChannel({
+    streamId: String(streamId),
+    name,
+    previousStreamId,
+    updatedAt: Date.now(),
+  });
+  return previousStreamId;
 };
 
 // ── Watchlist (Want to Watch) ───────────────────────────────────────────────

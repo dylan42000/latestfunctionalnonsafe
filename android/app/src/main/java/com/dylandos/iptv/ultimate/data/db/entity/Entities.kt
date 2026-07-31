@@ -1,6 +1,7 @@
 package com.dylandos.iptv.ultimate.data.db.entity
 
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -45,9 +46,13 @@ data class ChannelEntity(
     val lastFetchedAt: Long = 0L
 )
 
-@Entity(tableName = "favorites")
+@Entity(
+    tableName = "favorites",
+    primaryKeys = ["streamId", "streamType"],
+    indices = [Index(value = ["streamType", "addedAt"])]
+)
 data class FavoriteEntity(
-    @PrimaryKey val streamId: Int,
+    val streamId: Int,
     val streamType: String, // "live", "vod", "series"
     val addedAt: Long = System.currentTimeMillis()
 )
@@ -129,4 +134,154 @@ data class EpgProgramEntity(
     val description: String = "",
     val startTime: Long,         // UTC epoch millis
     val endTime: Long            // UTC epoch millis
+)
+
+/**
+ * Maps XMLTV display-name / id variants onto the canonical channel id used in
+ * [EpgProgramEntity.channelId]. Keeps programme rows stored once while matching
+ * still resolves Xtream `epg_channel_id` aliases.
+ */
+@Entity(
+    tableName = "epg_channel_aliases",
+    indices = [Index(value = ["canonicalChannelId"])]
+)
+data class EpgChannelAliasEntity(
+    @PrimaryKey val alias: String,
+    val canonicalChannelId: String
+)
+
+@Entity(
+    tableName = "hidden_categories",
+    primaryKeys = ["providerKey", "contentType", "categoryId"],
+    indices = [Index(value = ["providerKey", "contentType"])]
+)
+data class HiddenCategoryEntity(
+    val providerKey: String,
+    val contentType: String,
+    val categoryId: String,
+    val hiddenAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "scheduled_recordings",
+    indices = [Index(value = ["scheduledStartMs"]), Index(value = ["scheduledEndMs"])]
+)
+data class ScheduledRecordingEntity(
+    @PrimaryKey val id: String,
+    val channelName: String,
+    val channelId: Int,
+    val streamUrl: String,
+    val programTitle: String,
+    val scheduledStartMs: Long,
+    val scheduledEndMs: Long,
+    val preBufferMs: Long,
+    val postBufferMs: Long,
+    val recordingType: String = "once",
+    val matchKeyword: String = ""
+)
+
+/** A user-defined, provider/profile-scoped collection of IPTV content. */
+@Entity(
+    tableName = "custom_lists",
+    indices = [
+        Index(value = ["providerKey", "profileId", "normalizedName"], unique = true),
+        Index(value = ["providerKey", "profileId", "sortPosition"])
+    ]
+)
+data class CustomListEntity(
+    @PrimaryKey val id: String,
+    val providerKey: String,
+    val profileId: String,
+    val name: String,
+    val normalizedName: String,
+    val iconToken: String? = null,
+    val colorToken: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val sortPosition: Int = 0,
+    /** Null = top-level list/folder; otherwise parent folder id. */
+    val parentListId: String? = null
+)
+
+/** A content reference in a custom list; deleting the parent list cascades here. */
+@Entity(
+    tableName = "custom_list_items",
+    primaryKeys = ["listId", "contentType", "contentId", "providerKey", "profileId"],
+    foreignKeys = [
+        ForeignKey(
+            entity = CustomListEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["listId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["listId", "sortPosition"]),
+        Index(value = ["providerKey", "profileId", "contentType", "contentId"])
+    ]
+)
+data class CustomListItemEntity(
+    val listId: String,
+    val contentType: String,
+    val contentId: String,
+    val providerKey: String,
+    val profileId: String,
+    val addedAt: Long = System.currentTimeMillis(),
+    val sortPosition: Int = 0,
+    val fallbackTitle: String? = null,
+    val fallbackArtworkUrl: String? = null
+)
+
+/**
+ * Category-scoped movie catalog cache. Network responses are written once; the
+ * Movies screen pages with LIMIT/OFFSET so ViewModels never hold giant lists.
+ */
+@Entity(
+    tableName = "cached_movies",
+    primaryKeys = ["categoryKey", "streamId"],
+    indices = [Index(value = ["categoryKey", "sortIndex"])]
+)
+data class CachedMovieEntity(
+    val categoryKey: String,
+    val streamId: Int,
+    val sortIndex: Int,
+    val num: Int = 0,
+    val name: String,
+    val streamType: String = "movie",
+    val streamIcon: String? = null,
+    val rating: String? = null,
+    val rating5Based: Double = 0.0,
+    val added: String? = null,
+    val categoryId: String? = null,
+    val containerExtension: String? = null,
+    val customSid: String? = null,
+    val directSource: String? = null
+)
+
+/**
+ * Category-scoped series catalog cache — same paging contract as [CachedMovieEntity].
+ */
+@Entity(
+    tableName = "cached_series",
+    primaryKeys = ["categoryKey", "seriesId"],
+    indices = [Index(value = ["categoryKey", "sortIndex"])]
+)
+data class CachedSeriesEntity(
+    val categoryKey: String,
+    val seriesId: Int,
+    val sortIndex: Int,
+    val num: Int = 0,
+    val name: String,
+    val cover: String? = null,
+    val plot: String? = null,
+    val castNames: String? = null,
+    val director: String? = null,
+    val genre: String? = null,
+    val releaseDate: String? = null,
+    val lastModified: String? = null,
+    val rating: String? = null,
+    val rating5Based: Double = 0.0,
+    val youtubeTrailer: String? = null,
+    val episodeRunTime: String? = null,
+    val categoryId: String? = null
 )

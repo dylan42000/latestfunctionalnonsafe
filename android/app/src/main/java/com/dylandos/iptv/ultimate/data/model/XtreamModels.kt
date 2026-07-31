@@ -42,6 +42,40 @@ class FlexibleStringAdapter : TypeAdapter<String?>() {
 }
 
 /**
+ * Xtream often sends EPG `start_timestamp` / `stop_timestamp` as JSON strings.
+ * A strict Long field then becomes 0 and wall-clock parsing (wrong zone) shifts
+ * the whole Firestick guide — classic "shows 7:29 when it is 1:29 Mountain" bug.
+ */
+class FlexibleLongAdapter : TypeAdapter<Long>() {
+    override fun write(out: JsonWriter, value: Long?) {
+        out.value(value ?: 0L)
+    }
+
+    override fun read(`in`: JsonReader): Long = when (`in`.peek()) {
+        JsonToken.NULL -> {
+            `in`.nextNull()
+            0L
+        }
+        JsonToken.NUMBER -> {
+            val raw = `in`.nextString()
+            raw.toLongOrNull()
+                ?: raw.toDoubleOrNull()?.toLong()
+                ?: 0L
+        }
+        JsonToken.STRING -> {
+            val raw = `in`.nextString().trim()
+            raw.toLongOrNull()
+                ?: raw.toDoubleOrNull()?.toLong()
+                ?: 0L
+        }
+        else -> {
+            `in`.skipValue()
+            0L
+        }
+    }
+}
+
+/**
  * FlexibleStringMapAdapter — handles Xtream Codes API's inconsistent video/audio fields.
  *
  * The `video` and `audio` objects inside episode/movie info can have INTEGER values
@@ -80,6 +114,36 @@ class FlexibleStringMapAdapter : TypeAdapter<Map<String, String>?>() {
             }
             else -> { `in`.skipValue(); null }
         }
+    }
+}
+
+/**
+ * FlexibleIntAdapter — safely deserializes JSON integers OR numeric strings as Kotlin Int.
+ *
+ * Some Xtream Codes servers return integer fields like `episode_count` as JSON strings
+ * (e.g. `"episode_count": "10"`) while others return them as proper JSON numbers.
+ * Gson's strict Int reader throws on string tokens, leaving the field at its default (0),
+ * which caused the "0 eps" bug in the Series seasons rail and zero-count category display.
+ *
+ * Apply with @field:JsonAdapter(FlexibleIntAdapter::class) on any Int field that may be
+ * sent as a string by the server.
+ */
+class FlexibleIntAdapter : TypeAdapter<Int>() {
+    override fun write(out: JsonWriter, value: Int) { out.value(value) }
+    override fun read(`in`: JsonReader): Int = when (`in`.peek()) {
+        JsonToken.NULL    -> { `in`.nextNull(); 0 }
+        JsonToken.NUMBER  -> `in`.nextString().let { raw ->
+            raw.toIntOrNull()
+                ?: raw.toDoubleOrNull()?.toInt()
+                ?: 0
+        }
+        JsonToken.STRING  -> `in`.nextString().trim().let { s ->
+            s.toIntOrNull()
+                ?: s.toDoubleOrNull()?.toInt()
+                ?: 0
+        }
+        JsonToken.BOOLEAN -> if (`in`.nextBoolean()) 1 else 0
+        else              -> { `in`.skipValue(); 0 }
     }
 }
 
@@ -249,8 +313,10 @@ data class XtreamSeriesInfo(
 )
 
 data class Season(
+    @field:JsonAdapter(FlexibleIntAdapter::class)
     @SerializedName("season_number") val seasonNumber: Int,
     val name: String?,
+    @field:JsonAdapter(FlexibleIntAdapter::class)
     @SerializedName("episode_count") val episodeCount: Int,
     @SerializedName("overview") val overview: String?,
     @SerializedName("air_date") val airDate: String?,
@@ -318,8 +384,10 @@ data class XtreamEpgProgram(
     val end: String,
     val description: String?,
     @SerializedName("channel_id") val channelId: String,
-    @SerializedName("start_timestamp") val startTimestamp: Long,
-    @SerializedName("stop_timestamp") val stopTimestamp: Long,
+    @field:JsonAdapter(FlexibleLongAdapter::class)
+    @SerializedName("start_timestamp") val startTimestamp: Long = 0L,
+    @field:JsonAdapter(FlexibleLongAdapter::class)
+    @SerializedName("stop_timestamp") val stopTimestamp: Long = 0L,
     @SerializedName("now_playing") val nowPlaying: Int = 0,
     @SerializedName("has_archive") val hasArchive: Int = 0
 )

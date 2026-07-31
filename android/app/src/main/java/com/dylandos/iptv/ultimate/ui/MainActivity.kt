@@ -50,15 +50,18 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
         setContent {
+            val themeNameFlow = remember {
+                dataStore.data.map { prefs -> prefs[SettingsViewModel.KEY_APP_THEME] }
+            }
+            val accentHexFlow = remember {
+                dataStore.data.map { prefs -> prefs[SettingsViewModel.KEY_ACCENT_COLOR] }
+            }
+
             // Observe theme preference from DataStore — updates instantly when changed in Settings
-            val themeName by dataStore.data
-                .map { prefs -> prefs[SettingsViewModel.KEY_APP_THEME] }
-                .collectAsState(initial = null)
+            val themeName by themeNameFlow.collectAsState(initial = null)
             val currentTheme = remember(themeName) { appThemeFromName(themeName) }
 
-            val accentHex by dataStore.data
-                .map { prefs -> prefs[SettingsViewModel.KEY_ACCENT_COLOR] }
-                .collectAsState(initial = null)
+            val accentHex by accentHexFlow.collectAsState(initial = null)
 
             DylandosTheme(appTheme = currentTheme, customAccentHex = accentHex) {
                 Surface(

@@ -1,5 +1,6 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import {
+  Filter,
   Settings as SettingsIcon,
   Monitor,
   Tv,
@@ -38,6 +39,8 @@ type SettingsTab =
   | 'general'
   | 'playback'
   | 'epg'
+  | 'categories'
+  | 'filter'
   | 'appearance'
   | 'subtitles'
   | 'tmdb'
@@ -52,6 +55,8 @@ const TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
   { id: 'general', label: 'General', icon: <Monitor size={16} /> },
   { id: 'playback', label: 'Playback', icon: <Tv size={16} /> },
   { id: 'epg', label: 'EPG Guide', icon: <Database size={16} /> },
+  { id: 'categories', label: 'Category Priority', icon: <List size={16} /> },
+  { id: 'filter', label: 'Whitelist / Blacklist', icon: <Filter size={16} /> },
   { id: 'appearance', label: 'Appearance', icon: <Palette size={16} /> },
   { id: 'subtitles', label: 'Subtitles', icon: <Subtitles size={16} /> },
   { id: 'tmdb', label: 'TMDB', icon: <Film size={16} /> },
@@ -87,6 +92,60 @@ const Toggle: React.FC<{
     </button>
   </div>
 );
+
+const TokenListEditor: React.FC<{
+  label: string;
+  values: string[];
+  onChange: (next: string[]) => void;
+  placeholder?: string;
+}> = ({ label, values, onChange, placeholder }) => {
+  const [draft, setDraft] = useState('');
+  const add = () => {
+    const token = draft.trim().toUpperCase();
+    if (!token) return;
+    if (values.map(v => v.toUpperCase()).includes(token)) {
+      setDraft('');
+      return;
+    }
+    onChange([...values, token]);
+    setDraft('');
+  };
+  return (
+    <div className="py-2 px-1 space-y-2">
+      <p className="text-white/70 text-sm">{label}</p>
+      <div className="flex flex-wrap gap-1.5">
+        {values.map((token) => (
+          <button
+            key={token}
+            onClick={() => onChange(values.filter((v) => v !== token))}
+            className="px-2 py-1 rounded-lg bg-cyan-500/15 text-cyan-200 text-xs border border-cyan-500/30 hover:bg-red-500/20 hover:border-red-400/40 hover:text-red-200"
+            title="Remove"
+          >
+            {token} ×
+          </button>
+        ))}
+        {values.length === 0 && (
+          <span className="text-white/25 text-xs">None yet</span>
+        )}
+      </div>
+      <div className="flex gap-2">
+        <input
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') add(); }}
+          placeholder={placeholder ?? 'PREFIX'}
+          className="flex-1 px-3 py-2 bg-white/[0.04] border border-white/[0.08] rounded-xl text-white text-sm"
+        />
+        <button
+          onClick={add}
+          className="px-3 py-2 rounded-xl bg-cyan-500/20 text-cyan-200 text-sm border border-cyan-500/30"
+        >
+          Add
+        </button>
+      </div>
+    </div>
+  );
+};
 
 const NumberInput: React.FC<{
   value: number;
@@ -354,7 +413,8 @@ const EpgSourcesSection: React.FC<{
     <Section title="EPG Sources">
       <div className="space-y-3">
         <p className="text-white/30 text-xs">
-          Add external XMLTV sources. The Xtream built-in EPG URL is loaded automatically.
+          Add external XMLTV sources (.xml or .xml.gz). The Xtream built-in EPG URL is always loaded.
+          If this list is empty, curated public US/UK/CA feeds are used automatically (same as Firestick).
         </p>
 
         {/* Source list */}
@@ -493,7 +553,12 @@ const ParentalTab: React.FC<{
             <p className="text-white/30 text-xs mt-0.5">Require PIN to access locked content</p>
           </div>
           <button
-            onClick={() => onUpdate({ parentalControlsEnabled: !settings.parentalControlsEnabled })}
+            onClick={() => {
+              onUpdate({ parentalControlsEnabled: !settings.parentalControlsEnabled });
+              void import('../services/parentalControls').then(({ parentalControls }) => {
+                parentalControls.setEnabled(!settings.parentalControlsEnabled);
+              });
+            }}
             className={`relative w-10 rounded-full transition-colors ${settings.parentalControlsEnabled ? 'bg-cyan-500' : 'bg-white/15'}`}
             style={{ height: 22 }}
           >
@@ -767,6 +832,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 onChange={v => update({ confirmOnExit: v })}
                 label="Confirm before exit"
               />
+              <Toggle
+                checked={settings.opaqueWindow === true}
+                onChange={v => update({ opaqueWindow: v })}
+                label="Opaque window (MPV reliability)"
+                description="Solid black window instead of transparent HWND embed. Restart required after changing. Env DYLANDOS_OPAQUE_WINDOW=1 also works."
+              />
             </Section>
             <Section title="OSD">
               <NumberInput
@@ -917,10 +988,77 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   { value: '12h', label: '12-hour' },
                 ]}
               />
+              <Toggle
+                checked={settings.epgUsePublicFallbacks ?? false}
+                onChange={v => update({ epgUsePublicFallbacks: v })}
+                label="Use public XMLTV fallbacks"
+                description="Optional US/UK/CA mega-guides. Live/Guide already use Xtream short EPG when XMLTV misses."
+              />
             </Section>
 
             {/* EPG Sources */}
             <EpgSourcesSection settings={settings} onUpdate={update} onSuccess={success} onError={toastError} />
+          </>
+        );
+
+      case 'categories':
+        return (
+          <Section title="Category Priority (pin to top)">
+            <p className="text-white/40 text-xs px-1 mb-2">
+              Region prefixes listed first appear at the top of Live / Movies / Series category rails
+              (e.g. US, EN, AM for United States users).
+            </p>
+            <TokenListEditor
+              label="Priority prefixes"
+              values={settings.categoryPriorityPrefixes ?? []}
+              onChange={(categoryPriorityPrefixes) => update({ categoryPriorityPrefixes })}
+              placeholder="US"
+            />
+          </Section>
+        );
+
+      case 'filter':
+        return (
+          <>
+            <Section title="Content Filter">
+              <Toggle
+                checked={settings.contentFilterEnabled ?? false}
+                onChange={v => update({ contentFilterEnabled: v })}
+                label="Enable whitelist / blacklist"
+                description="Filter channels, movies, series, and categories by name prefix (US|, UK:, EN|, etc.)"
+              />
+              <SelectInput
+                value={settings.contentFilterMode ?? 'whitelist'}
+                onChange={v => update({ contentFilterMode: v as 'whitelist' | 'blacklist' })}
+                label="Filter mode"
+                options={[
+                  { value: 'whitelist', label: 'Whitelist (only show these)' },
+                  { value: 'blacklist', label: 'Blacklist (hide these)' },
+                ]}
+              />
+              <Toggle
+                checked={settings.contentFilterShowUntagged ?? true}
+                onChange={v => update({ contentFilterShowUntagged: v })}
+                label="Show untagged items"
+                description="Keep titles/categories with no detectable region prefix"
+              />
+            </Section>
+            <Section title="Allowed prefixes (whitelist)">
+              <TokenListEditor
+                label="Allow"
+                values={settings.contentFilterAllowed ?? []}
+                onChange={(contentFilterAllowed) => update({ contentFilterAllowed })}
+                placeholder="US"
+              />
+            </Section>
+            <Section title="Blocked prefixes">
+              <TokenListEditor
+                label="Block"
+                values={settings.contentFilterBlocked ?? []}
+                onChange={(contentFilterBlocked) => update({ contentFilterBlocked })}
+                placeholder="XXX"
+              />
+            </Section>
           </>
         );
 
@@ -1008,6 +1146,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 label="Collapse sidebar by default"
               />
             </Section>
+            <Section title="Movies & Series">
+              <SelectInput
+                value={settings.mediaPosterSize ?? 'large'}
+                onChange={v => update({ mediaPosterSize: v as AppSettings['mediaPosterSize'] })}
+                label="Poster size"
+                description="Larger cards reduce each row for easier couch viewing"
+                options={[
+                  { value: 'standard', label: 'Standard' },
+                  { value: 'large', label: 'Large' },
+                  { value: 'extra-large', label: 'Extra Large' },
+                ]}
+              />
+            </Section>
           </>
         );
 
@@ -1021,7 +1172,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 label="Font size"
                 suffix="px"
                 min={12}
-                max={48}
+                max={72}
               />
               <TextInput
                 value={settings.subtitleFontColor}
@@ -1029,11 +1180,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 label="Font color"
                 placeholder="#ffffff"
               />
-              <Toggle
-                checked={settings.subtitleOutlineWidth > 0}
-                onChange={v => update({ subtitleOutlineWidth: v ? 2 : 0 })}
+              <NumberInput
+                value={settings.subtitleOutlineWidth}
+                onChange={v => update({ subtitleOutlineWidth: Math.max(0, Math.min(8, v)) })}
                 label="Text outline"
-                description="Adds shadow outline for readability"
+                description="0 disables the outline"
+                suffix="px"
+                min={0}
+                max={8}
               />
               <NumberInput
                 value={Math.round(settings.subtitleBackgroundOpacity * 100)}
@@ -1106,6 +1260,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 min={1}
                 max={4}
               />
+              <Toggle
+                checked={settings.liveTimeshiftEnabled !== false}
+                onChange={v => update({ liveTimeshiftEnabled: v })}
+                label="Pause-live timeshift buffer"
+                description="Keep a scrubbable MPV demuxer back-buffer when pausing live TV"
+              />
+              <Toggle
+                checked={settings.fieldTelemetryEnabled !== false}
+                onChange={v => update({ fieldTelemetryEnabled: v })}
+                label="Field telemetry (local)"
+                description="Anonymized crash + playback failure codes saved locally — no credentials"
+              />
             </Section>
             <Section title="Backup & Restore">
               <div className="flex gap-3 py-2">
@@ -1177,10 +1343,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 value={localSettings.preferredEngine ?? 'mpv'}
                 onChange={v => setLocalSettings(s => ({ ...s, preferredEngine: v as 'mpv' | 'hlsjs' }))}
                 label="Preferred Engine"
-                description="MPV uses native hardware decoding. HLS.js is the built-in web fallback."
+                description="MPV is primary for Live TV and Movies/Series. HLS.js is the automatic fallback if MPV fails."
                 options={[
                   { value: 'mpv', label: 'MPV (Recommended)' },
-                  { value: 'hlsjs', label: 'HLS.js (Built-in)' },
+                  { value: 'hlsjs', label: 'HLS.js only' },
                 ]}
               />
               <SelectInput

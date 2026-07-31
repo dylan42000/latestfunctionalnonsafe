@@ -69,7 +69,7 @@ fun EpgCanvasGrid(
     focusedChannelIndex: Int,
     dpPerMinute:         Dp             = 5.dp,
     modifier:            Modifier       = Modifier,
-    onProgramSelected:   (channelId: Int, channelName: String, title: String, startMs: Long, endMs: Long) -> Unit
+    onProgramSelected:   (channelId: Int, channelName: String, title: String, startMs: Long, endMs: Long, hasArchive: Boolean) -> Unit
 ) {
     val density      = LocalDensity.current
     val textMeasurer = rememberTextMeasurer()
@@ -129,7 +129,8 @@ fun EpgCanvasGrid(
                                     channel.streamId, channel.name,
                                     prog.title.ifBlank { channel.name },
                                     prog.startTimestamp * 1000L,
-                                    prog.stopTimestamp  * 1000L
+                                    prog.stopTimestamp  * 1000L,
+                                    prog.hasArchive > 0
                                 )
                             }
                         }

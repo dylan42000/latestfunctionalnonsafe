@@ -31,6 +31,7 @@ export interface AppSettings {
   sidebarCollapsed: boolean;
   showStreamHealthOverlay: boolean;
   osdTimeoutMs: number;
+  mediaPosterSize: 'standard' | 'large' | 'extra-large';
 
   // ── Subtitles ──
   subtitleFontSize: number;
@@ -74,6 +75,31 @@ export interface AppSettings {
   // ── Parental ──
   parentalControlsEnabled: boolean;
   parentalAutoLockAdult: boolean;
+
+  // ── Content filter / category priority ──
+  contentFilterEnabled: boolean;
+  contentFilterMode: 'whitelist' | 'blacklist';
+  contentFilterAllowed: string[];
+  contentFilterBlocked: string[];
+  contentFilterShowUntagged: boolean;
+  categoryPriorityPrefixes: string[];
+  epgUsePublicFallbacks: boolean;
+
+  /**
+   * Optional Windows reliability fallback: solid window instead of transparent
+   * MPV --wid embed. Prefer env DYLANDOS_OPAQUE_WINDOW=1 for one-shot tests.
+   * Restart required after changing.
+   */
+  opaqueWindow?: boolean;
+
+  /** Local anonymized crash + playback failure telemetry (no credentials). */
+  fieldTelemetryEnabled?: boolean;
+
+  /**
+   * Pause-live ring buffer via MPV demuxer back-cache.
+   * When true, live streams keep a scrubbable back-buffer on pause.
+   */
+  liveTimeshiftEnabled?: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -100,6 +126,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sidebarCollapsed: false,
   showStreamHealthOverlay: false,
   osdTimeoutMs: 5000,
+  mediaPosterSize: 'large',
   subtitleFontSize: 24,
   subtitleFontColor: '#FFFFFF',
   subtitleOutlineWidth: 2,
@@ -131,6 +158,29 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // Parental
   parentalControlsEnabled: false,
   parentalAutoLockAdult: true,
+  // Content filter
+  contentFilterEnabled: false,
+  contentFilterMode: 'whitelist',
+  contentFilterAllowed: ['US', 'USA', 'EN', 'ENG', 'AM', 'NA', 'CA', 'UK', 'AU'],
+  contentFilterBlocked: ['XXX', 'ADULT', '18', 'TEST', 'BACKUP'],
+  contentFilterShowUntagged: true,
+  categoryPriorityPrefixes: ['US', 'USA', 'EN', 'ENG', 'AM', 'NA', 'CA', 'UK'],
+  epgUsePublicFallbacks: false,
+  opaqueWindow: false,
+  fieldTelemetryEnabled: true,
+  liveTimeshiftEnabled: true,
 };
 
-export type AppPage = 'home' | 'live' | 'guide' | 'movies' | 'series' | 'dvr' | 'search' | 'favorites' | 'settings' | 'downloads';
+export type AppPage =
+  | 'home'
+  | 'live'
+  | 'guide'
+  | 'movies'
+  | 'series'
+  | 'dvr'
+  | 'search'
+  | 'favorites'
+  | 'settings'
+  | 'downloads'
+  | 'lists'
+  | 'multiview';

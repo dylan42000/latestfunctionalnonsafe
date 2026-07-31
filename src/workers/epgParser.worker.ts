@@ -4,6 +4,7 @@
 interface EPGChannel {
   id: string;
   displayName: string;
+  aliases?: string[];
   icon?: string;
 }
 
@@ -36,10 +37,10 @@ interface WorkerResponse {
 }
 
 function parseXmltvTimestamp(ts: string): string {
-  const match = ts.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\s*([+-]\d{4})?$/);
+  const match = ts.trim().match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*(Z|[+-]\d{4})?$/i);
   if (!match) return ts;
-  const [, year, month, day, hour, min, sec, tz] = match;
-  const tzFormatted = tz ? `${tz.slice(0, 3)}:${tz.slice(3)}` : '+00:00';
+  const [, year, month, day, hour, min, sec = '00', tz] = match;
+  const tzFormatted = !tz ? '' : tz.toUpperCase() === 'Z' ? 'Z' : `${tz.slice(0, 3)}:${tz.slice(3)}`;
   return `${year}-${month}-${day}T${hour}:${min}:${sec}${tzFormatted}`;
 }
 
@@ -48,9 +49,23 @@ function getTextContent(parent: Element, tagName: string): string {
   return el?.textContent?.trim() ?? '';
 }
 
+function getDisplayNames(parent: Element): string[] {
+  const names = new Set<string>();
+  const elements = parent.getElementsByTagName('display-name');
+  for (let i = 0; i < elements.length; i++) {
+    const name = elements[i]?.textContent?.trim();
+    if (name) names.add(name);
+  }
+  return Array.from(names);
+}
+
 function parseXmltvXml(xmlText: string): EPGData {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'text/xml');
+  const parseError = doc.getElementsByTagName('parsererror')[0];
+  if (parseError) {
+    throw new Error(`Invalid XMLTV document: ${parseError.textContent?.trim() || 'XML parse error'}`);
+  }
 
   const channels: Record<string, EPGChannel> = {};
   const programs: Record<string, EPGProgram[]> = {};
@@ -60,9 +75,11 @@ function parseXmltvXml(xmlText: string): EPGData {
     const el = channelEls[i];
     const id = el.getAttribute('id') ?? '';
     if (!id) continue;
+    const aliases = getDisplayNames(el);
     channels[id] = {
       id,
-      displayName: getTextContent(el, 'display-name'),
+      displayName: aliases[0] ?? id,
+      aliases,
       icon: el.getElementsByTagName('icon')[0]?.getAttribute('src') ?? undefined,
     };
     programs[id] = [];
@@ -88,6 +105,9 @@ function parseXmltvXml(xmlText: string): EPGData {
     };
 
     if (!programs[channelId]) programs[channelId] = [];
+    if (!channels[channelId]) {
+      channels[channelId] = { id: channelId, displayName: channelId, aliases: [channelId] };
+    }
     programs[channelId].push(program);
   }
 

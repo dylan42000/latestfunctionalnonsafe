@@ -39,7 +39,8 @@ data class LoginUiState(
 @HiltViewModel
 class LoginViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val xtreamRepository: XtreamRepository
+    private val xtreamRepository: XtreamRepository,
+    private val database: com.dylandos.iptv.ultimate.data.db.AppDatabase
 ) : ViewModel() {
 
     companion object {
@@ -69,6 +70,7 @@ class LoginViewModel @Inject constructor(
         if (mode == LoginMode.XTREAM && server.isNotEmpty() && user.isNotEmpty()) {
             // Reconnect repository silently; no network call — just restores session
             xtreamRepository.connect(XtreamProfile("default", "Default", server, user, pass, true))
+            runCatching { xtreamRepository.refreshProviderTimezone() }
             _state.value = _state.value.copy(
                 mode = mode, serverUrl = server, username = user, password = pass,
                 hasExistingCredentials = true, isLoggedIn = true
@@ -100,6 +102,11 @@ class LoginViewModel @Inject constructor(
             _state.value = _state.value.copy(isLoading = true, error = null)
             val (ok, msg) = xtreamRepository.testConnection(s.serverUrl, s.username, s.password)
             if (ok) {
+                // Clear the database to fix the Ghost Account leak
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    database.clearAllTables()
+                }
+
                 // Save to DataStore
                 context.dataStore.edit { prefs ->
                     prefs[SERVER_URL_KEY] = s.serverUrl.trimEnd('/')
@@ -110,6 +117,7 @@ class LoginViewModel @Inject constructor(
                 // Connect repository
                 xtreamRepository.connect(XtreamProfile("default", "Default",
                     s.serverUrl, s.username, s.password, true))
+                runCatching { xtreamRepository.refreshProviderTimezone() }
                 _state.value = _state.value.copy(isLoading = false, isLoggedIn = true)
                 Timber.i("Xtream login successful: ${s.serverUrl}")
             } else {

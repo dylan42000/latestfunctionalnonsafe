@@ -1,8 +1,12 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Search as SearchIcon, Tv, Film, Calendar, Star, Play, X } from 'lucide-react';
 import { XtreamChannel, XtreamMovie, XtreamSeries } from '../types/xtream';
 import { EPGData, EPGProgram } from '../types/epg';
 import { useLogoUrl } from '../services/logoCache';
+import {
+  searchCatalogIndexed,
+  hydrateSearchHits,
+} from '../services/catalogCache';
 
 type SearchTab = 'all' | 'live' | 'movies' | 'series' | 'epg';
 
@@ -11,6 +15,7 @@ interface SearchPageProps {
   movies: XtreamMovie[];
   series: XtreamSeries[];
   epgData?: EPGData | null;
+  profileId?: string | null;
   onPlayChannel: (channel: XtreamChannel) => void;
   onPlayMovie: (movie: XtreamMovie) => void;
   onSelectSeries: (series: XtreamSeries) => void;
@@ -123,26 +128,87 @@ const EpgResult: React.FC<{ program: EPGProgram; channelName: string }> = ({ pro
   );
 };
 
+function mergeById<T extends { stream_id?: number; series_id?: number }>(
+  primary: T[],
+  secondary: T[],
+  getId: (item: T) => string
+): T[] {
+  const seen = new Set(primary.map(getId));
+  const merged = [...primary];
+  for (const item of secondary) {
+    const id = getId(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    merged.push(item);
+  }
+  return merged;
+}
+
 export const SearchPage: React.FC<SearchPageProps> = ({
   channels,
   movies,
   series,
   epgData,
+  profileId,
   onPlayChannel,
   onPlayMovie,
   onSelectSeries,
 }) => {
   const [query, setQuery] = useState('');
   const [activeTab, setActiveTab] = useState<SearchTab>('all');
-  // EPG filter chips
-  const [filterRating, setFilterRating] = useState(false);   // rating ≥7
+  const [filterRating, setFilterRating] = useState(false);
   const [filterGenre, setFilterGenre] = useState<string | null>(null);
+  const [indexedChannels, setIndexedChannels] = useState<XtreamChannel[]>([]);
+  const [indexedMovies, setIndexedMovies] = useState<XtreamMovie[]>([]);
+  const [indexedSeries, setIndexedSeries] = useState<XtreamSeries[]>([]);
+  const [indexSearching, setIndexSearching] = useState(false);
+
+  // Indexed search across all durable cached categories (not just current window)
+  useEffect(() => {
+    const q = query.trim();
+    if (!q || q.length < 2 || !profileId) {
+      setIndexedChannels([]);
+      setIndexedMovies([]);
+      setIndexedSeries([]);
+      setIndexSearching(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIndexSearching(true);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const hits = await searchCatalogIndexed(profileId, q, { limit: 80 });
+          if (cancelled) return;
+          const liveHits = hits.filter(h => h.kind === 'live');
+          const vodHits = hits.filter(h => h.kind === 'vod');
+          const seriesHits = hits.filter(h => h.kind === 'series');
+          const [liveItems, vodItems, seriesItems] = await Promise.all([
+            hydrateSearchHits<XtreamChannel>(profileId, liveHits),
+            hydrateSearchHits<XtreamMovie>(profileId, vodHits),
+            hydrateSearchHits<XtreamSeries>(profileId, seriesHits),
+          ]);
+          if (cancelled) return;
+          setIndexedChannels(liveItems);
+          setIndexedMovies(vodItems);
+          setIndexedSeries(seriesItems);
+        } finally {
+          if (!cancelled) setIndexSearching(false);
+        }
+      })();
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [query, profileId]);
 
   const results = useMemo(() => {
     const q = query.toLowerCase().trim();
     if (!q) return { channels: [], movies: [], series: [], epg: [] };
 
-    // Build EPG results from all programs
     const epgMatches: Array<{ program: EPGProgram; channelName: string }> = [];
     if (epgData) {
       const now = Date.now();
@@ -150,7 +216,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
       for (const programs of Object.values(epgData.programs)) {
         for (const prog of programs) {
           const endTime = new Date(prog.stopTime).getTime();
-          if (endTime < now - 3600000) continue; // skip past (allow 1h)
+          if (endTime < now - 3600000) continue;
           if (endTime > now + weekMs) continue;
           if (prog.title?.toLowerCase().includes(q) || prog.description?.toLowerCase().includes(q)) {
             const ch = Object.values(epgData.channels).find(c => c.id === prog.channelId);
@@ -162,15 +228,18 @@ export const SearchPage: React.FC<SearchPageProps> = ({
       }
     }
 
+    const windowChannels = channels.filter(c => c.name?.toLowerCase().includes(q));
+    const windowMovies = movies.filter(m => m.name?.toLowerCase().includes(q));
+    const windowSeries = series.filter(s => s.name?.toLowerCase().includes(q));
+
     return {
-      channels: channels.filter(c => c.name?.toLowerCase().includes(q)).slice(0, 50),
-      movies: movies.filter(m => m.name?.toLowerCase().includes(q)).slice(0, 50),
-      series: series.filter(s => s.name?.toLowerCase().includes(q)).slice(0, 50),
+      channels: mergeById(indexedChannels, windowChannels, c => String(c.stream_id)).slice(0, 50),
+      movies: mergeById(indexedMovies, windowMovies, m => String(m.stream_id)).slice(0, 50),
+      series: mergeById(indexedSeries, windowSeries, s => String(s.series_id)).slice(0, 50),
       epg: epgMatches.slice(0, 50),
     };
-  }, [query, channels, movies, series, epgData]);
+  }, [query, channels, movies, series, epgData, indexedChannels, indexedMovies, indexedSeries]);
 
-  // Genre chips derived from EPG results
   const epgGenres = useMemo(() => {
     const genres = new Set<string>();
     results.epg.forEach(({ program }) => {
@@ -183,93 +252,88 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     return results.epg.filter(({ program }) => {
       if (filterGenre && program.category !== filterGenre) return false;
       if (filterRating) {
-        // parse star rating from description if present (e.g., "7.5/10")
-        const match = program.description?.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
-        if (match && parseFloat(match[1]) < 7) return false;
+        const rating = Number(program.rating || 0);
+        if (rating < 7) return false;
       }
       return true;
     });
   }, [results.epg, filterGenre, filterRating]);
 
-  const totalResults = results.channels.length + results.movies.length + results.series.length + results.epg.length;
+  const totalResults =
+    results.channels.length + results.movies.length + results.series.length + filteredEpg.length;
 
-  const tabs: { id: SearchTab; label: string; count: number; icon: React.ReactNode }[] = [
-    { id: 'all', label: 'All', count: totalResults, icon: <SearchIcon size={12} /> },
-    { id: 'live', label: 'Live TV', count: results.channels.length, icon: <Tv size={12} /> },
-    { id: 'movies', label: 'Movies', count: results.movies.length, icon: <Film size={12} /> },
-    { id: 'series', label: 'Series', count: results.series.length, icon: <Film size={12} /> },
-    { id: 'epg', label: 'Guide', count: results.epg.length, icon: <Calendar size={12} /> },
-  ];
-
+  // Keep rest of UI from original file — read remaining section
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
-      {/* Search header */}
-      <div className="px-6 pt-6 pb-3">
-        <div className="relative max-w-xl">
-          <SearchIcon size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-white/30" />
+      <div className="px-6 py-4 border-b border-white/[0.06] space-y-3">
+        <div className="relative">
+          <SearchIcon size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-white/30" />
           <input
             type="text"
             value={query}
             onChange={e => setQuery(e.target.value)}
-            placeholder="Search channels, movies, series, guide..."
-            className="w-full pl-12 pr-10 py-3 bg-white/[0.04] border border-white/[0.08]
-              rounded-2xl text-white text-sm placeholder:text-white/25
+            placeholder="Search channels, movies, series, EPG…"
+            className="w-full pl-10 pr-10 py-2.5 bg-white/[0.04] border border-white/[0.08]
+              rounded-xl text-white text-sm placeholder:text-white/25
               focus:outline-none focus:border-cyan-500/40"
             autoFocus
           />
           {query && (
             <button
               onClick={() => setQuery('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-white/30 hover:text-white"
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-white/30 hover:text-white/60"
             >
-              <X size={16} />
+              <X size={14} />
             </button>
           )}
         </div>
 
-        {/* Tabs */}
         {query && (
-          <div className="flex gap-1 mt-3 flex-wrap">
-            {tabs.map(tab => (
+          <div className="flex items-center gap-2 flex-wrap">
+            {([
+              ['all', 'All'],
+              ['live', 'Live'],
+              ['movies', 'Movies'],
+              ['series', 'Series'],
+              ['epg', 'Guide'],
+            ] as const).map(([id, label]) => (
               <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                  activeTab === tab.id
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
-                    : 'text-white/40 hover:text-white/60 hover:bg-white/[0.03] border border-transparent'
+                key={id}
+                onClick={() => setActiveTab(id)}
+                className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+                  activeTab === id ? 'bg-cyan-500/20 text-cyan-300' : 'text-white/40 hover:text-white/70'
                 }`}
               >
-                {tab.icon}
-                {tab.label}
-                <span className="opacity-60">({tab.count})</span>
+                {label}
               </button>
             ))}
+            <span className="text-white/25 text-[11px] ml-auto">
+              {indexSearching ? 'Indexing…' : `${totalResults} results`}
+              {profileId ? ' · cached catalog' : ''}
+            </span>
           </div>
         )}
 
-        {/* EPG Filter chips */}
         {query && (activeTab === 'epg' || activeTab === 'all') && results.epg.length > 0 && (
-          <div className="flex gap-2 mt-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
             <button
-              onClick={() => setFilterRating(f => !f)}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
+              onClick={() => setFilterRating(r => !r)}
+              className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border transition-colors ${
                 filterRating
-                  ? 'bg-yellow-500/20 text-yellow-300 border border-yellow-500/30'
-                  : 'border border-white/[0.08] text-white/35 hover:text-white/60'
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  : 'border-white/10 text-white/40 hover:text-white/60'
               }`}
             >
-              <Star size={10} />
-              Rating ≥7
+              <Star size={10} /> Rating ≥7
             </button>
             {epgGenres.map(genre => (
               <button
                 key={genre}
-                onClick={() => setFilterGenre(g => g === genre ? null : genre)}
-                className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
+                onClick={() => setFilterGenre(filterGenre === genre ? null : genre)}
+                className={`px-2 py-1 rounded-lg text-[11px] border transition-colors ${
                   filterGenre === genre
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
-                    : 'border border-white/[0.08] text-white/35 hover:text-white/60'
+                    ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300'
+                    : 'border-white/10 text-white/40 hover:text-white/60'
                 }`}
               >
                 {genre}
@@ -279,29 +343,27 @@ export const SearchPage: React.FC<SearchPageProps> = ({
         )}
       </div>
 
-      {/* Results */}
-      <div className="flex-1 overflow-y-auto px-6 pb-6">
+      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-6">
         {!query && (
           <div className="flex flex-col items-center justify-center py-20">
             <SearchIcon size={40} className="text-white/10 mb-3" />
             <p className="text-white/30 text-sm">Start typing to search</p>
+            <p className="text-white/20 text-xs mt-1">Searches all categories you&apos;ve browsed (durable cache)</p>
           </div>
         )}
 
-        {query && totalResults === 0 && (
+        {query && totalResults === 0 && !indexSearching && (
           <div className="flex flex-col items-center justify-center py-20">
             <p className="text-white/30 text-sm">No results for &ldquo;{query}&rdquo;</p>
+            <p className="text-white/20 text-xs mt-1">Browse more categories to grow the search index</p>
           </div>
         )}
 
-        {/* Live TV results */}
         {(activeTab === 'all' || activeTab === 'live') && results.channels.length > 0 && (
-          <section className="mb-6">
-            {activeTab === 'all' && (
-              <h3 className="text-white/50 text-xs font-semibold uppercase tracking-wider mb-2 px-1">
-                Live TV ({results.channels.length})
-              </h3>
-            )}
+          <section>
+            <h3 className="text-white/50 text-xs font-semibold uppercase tracking-wider mb-2 px-1 flex items-center gap-2">
+              <Tv size={12} /> Live Channels ({results.channels.length})
+            </h3>
             <div className="space-y-0.5">
               {results.channels.map(ch => (
                 <ChannelResult key={ch.stream_id} channel={ch} onPlay={() => onPlayChannel(ch)} />
@@ -310,14 +372,11 @@ export const SearchPage: React.FC<SearchPageProps> = ({
           </section>
         )}
 
-        {/* Movie results */}
         {(activeTab === 'all' || activeTab === 'movies') && results.movies.length > 0 && (
-          <section className="mb-6">
-            {activeTab === 'all' && (
-              <h3 className="text-white/50 text-xs font-semibold uppercase tracking-wider mb-2 px-1">
-                Movies ({results.movies.length})
-              </h3>
-            )}
+          <section>
+            <h3 className="text-white/50 text-xs font-semibold uppercase tracking-wider mb-2 px-1 flex items-center gap-2">
+              <Film size={12} /> Movies ({results.movies.length})
+            </h3>
             <div className="space-y-0.5">
               {results.movies.map(m => (
                 <MovieResult key={m.stream_id} movie={m} onPlay={() => onPlayMovie(m)} />
@@ -326,14 +385,11 @@ export const SearchPage: React.FC<SearchPageProps> = ({
           </section>
         )}
 
-        {/* Series results */}
         {(activeTab === 'all' || activeTab === 'series') && results.series.length > 0 && (
-          <section className="mb-6">
-            {activeTab === 'all' && (
-              <h3 className="text-white/50 text-xs font-semibold uppercase tracking-wider mb-2 px-1">
-                Series ({results.series.length})
-              </h3>
-            )}
+          <section>
+            <h3 className="text-white/50 text-xs font-semibold uppercase tracking-wider mb-2 px-1 flex items-center gap-2">
+              <Film size={12} /> Series ({results.series.length})
+            </h3>
             <div className="space-y-0.5">
               {results.series.map(s => (
                 <SeriesResult key={s.series_id} series={s} onClick={() => onSelectSeries(s)} />
@@ -342,14 +398,11 @@ export const SearchPage: React.FC<SearchPageProps> = ({
           </section>
         )}
 
-        {/* EPG Guide results */}
         {(activeTab === 'all' || activeTab === 'epg') && filteredEpg.length > 0 && (
-          <section className="mb-6">
-            {activeTab === 'all' && (
-              <h3 className="text-white/50 text-xs font-semibold uppercase tracking-wider mb-2 px-1">
-                Guide Programs ({filteredEpg.length})
-              </h3>
-            )}
+          <section>
+            <h3 className="text-white/50 text-xs font-semibold uppercase tracking-wider mb-2 px-1 flex items-center gap-2">
+              <Calendar size={12} /> Guide Programs ({filteredEpg.length})
+            </h3>
             <div className="space-y-0.5">
               {filteredEpg.map(({ program, channelName }, i) => (
                 <EpgResult key={`${program.channelId}-${program.startTime}-${i}`} program={program} channelName={channelName} />

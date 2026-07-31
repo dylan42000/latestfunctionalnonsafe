@@ -1,22 +1,24 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
-    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.2.10"
     id("com.google.dagger.hilt.android")
-    id("org.jetbrains.kotlin.plugin.serialization") version "2.0.21"
+    id("org.jetbrains.kotlin.plugin.serialization") version "2.2.10"
     id("com.google.devtools.ksp")  // KSP replaces KAPT — ~40% faster annotation processing
 }
 
 android {
     namespace = "com.dylandos.iptv.ultimate"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.dylandos.iptv.ultimate"
         minSdk = 21  // Android 5.0 - Wide device compatibility
-        targetSdk = 34
-        versionCode = 48
-        versionName = "4.0.0"
+        targetSdk = 35
+        versionCode = 85
+        versionName = "4.10.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -67,10 +69,18 @@ android {
 
     signingConfigs {
         create("release") {
+            val localProperties = Properties().apply {
+                val propertiesFile = rootProject.file("local.properties")
+                if (propertiesFile.exists()) propertiesFile.inputStream().use { load(it) }
+            }
+            fun releaseSecret(name: String): String =
+                providers.environmentVariable(name).orNull
+                    ?: localProperties.getProperty(name)
+                    ?: error("Missing $name in the environment or untracked local.properties")
             storeFile = file("dylandos-release.jks")
-            storePassword = "Dylandos2026!"
+            storePassword = releaseSecret("DYLANDOS_RELEASE_STORE_PASSWORD")
             keyAlias = "dylandos"
-            keyPassword = "Dylandos2026!"
+            keyPassword = releaseSecret("DYLANDOS_RELEASE_KEY_PASSWORD")
         }
     }
 
@@ -103,6 +113,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
     }
 
     kotlinOptions {
@@ -125,23 +136,16 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            // Keep debug symbols for both LibVLC and MPV native libraries
+            useLegacyPackaging = true
             keepDebugSymbols += setOf(
                 "*/armeabi-v7a/libvlc*.so",
                 "*/arm64-v8a/libvlc*.so",
-                "*/armeabi-v7a/libmpv*.so",
-                "*/arm64-v8a/libmpv*.so",
-                "*/armeabi-v7a/libavcodec*.so",
-                "*/arm64-v8a/libavcodec*.so",
-                "*/armeabi-v7a/libavformat*.so",
-                "*/arm64-v8a/libavformat*.so",
-                "*/armeabi-v7a/libswscale*.so",
-                "*/arm64-v8a/libswscale*.so",
-                "*/armeabi-v7a/libswresample*.so",
-                "*/arm64-v8a/libswresample*.so",
+                "*/armeabi-v7a/libmpv.so",
+                "*/arm64-v8a/libmpv.so",
+                "*/armeabi-v7a/libplayer.so",
+                "*/arm64-v8a/libplayer.so",
             )
-            // Both LibVLC and MPV bundle their own libc++_shared.so — pick the first one found
-            // All ABI variants must be listed; libvlc-all ships x86/x86_64 too
+            // libvlc-all may ship libc++_shared.so across ABIs — pick first.
             pickFirsts += setOf(
                 "lib/armeabi-v7a/libc++_shared.so",
                 "lib/arm64-v8a/libc++_shared.so",
@@ -153,6 +157,7 @@ android {
 }
 
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     // ── Core Android ──────────────────────────────────────────────────
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
@@ -181,8 +186,8 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.8.5")
 
     // ── Hilt Dependency Injection ────────────────────────────────────
-    implementation("com.google.dagger:hilt-android:2.51.1")
-    ksp("com.google.dagger:hilt-android-compiler:2.51.1")
+    implementation("com.google.dagger:hilt-android:2.57.2")
+    ksp("com.google.dagger:hilt-android-compiler:2.57.2")
     implementation("androidx.hilt:hilt-navigation-compose:1.2.0")
     implementation("androidx.hilt:hilt-work:1.2.0")
     ksp("androidx.hilt:hilt-compiler:1.2.0")
@@ -192,6 +197,11 @@ dependencies {
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
+
+    // ── Paging 3 — paginated VOD grid display (OOM fix for large providers) ──
+    val pagingVersion = "3.3.5"
+    implementation("androidx.paging:paging-runtime-ktx:$pagingVersion")
+    implementation("androidx.paging:paging-compose:$pagingVersion")
 
     // ── DataStore ────────────────────────────────────────────────────
     implementation("androidx.datastore:datastore-preferences:1.1.1")
@@ -229,19 +239,11 @@ dependencies {
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
 
-    // ── LibVLC (Primary Player - Live TV + DVR) ──────────────────────
+    // ── LibVLC (Live + VOD backup) + Media3 (last resort / USB timeshift) ──
     // Pre-built ARM + ARM64 native .so included — no NDK compile needed
     implementation("org.videolan.android:libvlc-all:3.6.0")
-
-    // ── MPV (Secondary Player - VOD / HDR / MKV) ─────────────────────
-    // The is.xyz.mpv.MPVLib API is provided by a compile-time stub in
-    // app/src/main/java/is/xyz/mpv/MPVLib.kt (see that file for details).
-    // At runtime, the real prebuilt AAR from https://github.com/mpv-android/mpv-android
-    // must be placed in app/libs/libmpv-android.aar (see ANDROID_BUILD_GUIDE.md).
-    // Without the AAR the app falls back to ExoPlayer automatically.
-    // NOTE: If you add the real AAR to libs/ later, add:
-    //   implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
-    // and remove this comment block.
+    // MPV natives are packaged from app/src/main/jniLibs (extracted from mpv-android APKs).
+    // VOD/Series primary engine: MPV → LibVLC → Media3.
 
     // ── WorkManager ──────────────────────────────────────────────────
     implementation("androidx.work:work-runtime-ktx:2.10.0")

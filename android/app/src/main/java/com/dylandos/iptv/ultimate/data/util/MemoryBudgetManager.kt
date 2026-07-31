@@ -20,14 +20,14 @@ import javax.inject.Singleton
  * │ Image cache (Coil)     │  8 % heap│ 12 % heap │ 15 % heap │
  * │   — min/max clamp      │  16–32 MB│  32–64 MB │ 64–128 MB │
  * │ Disk image cache       │  50 MB   │  100 MB   │  200 MB   │
- * │ Engine buffers (MPV)   │ 15 % heap│ 20 % heap │ 25 % heap │
+ * │ Engine buffers (VLC/M3)│ 15 % heap│ 20 % heap │ 25 % heap │
  * │   — min/max clamp      │  24–48 MB│  48–96 MB │ 96–192 MB │
  * │ Room/data layer        │   8 MB   │   16 MB   │   32 MB   │
  * └────────────────────────┴──────────┴───────────┴───────────┘
  *
  * These values are exposed as [budget] (computed once, lazily) and consumed by:
  * - DylandosApp.newImageLoader()   — Coil memory + disk cache sizes
- * - DualMediaEngine / MpvEngine    — engine buffer allocation
+ * - LibVlcFactory / LazyExoPlayerHost / PlayerScreen — buffer budgets
  * - Room MemoryCacheSize           — DB write-ahead log hint
  */
 @Singleton
@@ -58,7 +58,7 @@ class MemoryBudgetManager @Inject constructor(
         val imageCacheMb: Int,
         /** Coil disk cache size in MB */
         val imageDiskCacheMb: Int,
-        /** MPV/ExoPlayer internal buffer size in MB (passed to EngineConfig) */
+        /** LibVLC / Media3 internal buffer size in MB */
         val engineBufferMb: Int,
         /** Room DB memory budget in MB */
         val roomCacheMb: Int,

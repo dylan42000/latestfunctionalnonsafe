@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Star
@@ -20,12 +21,16 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.painter.ColorPainter
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
+import androidx.compose.ui.platform.LocalContext
 import com.dylandos.iptv.ultimate.ui.theme.DylandosPalette
 
 /**
@@ -64,33 +69,48 @@ fun PosterCard(
     modifier: Modifier = Modifier,
 ) {
     var isFocused by remember { mutableStateOf(false) }
+    val posterCacheKey = remember(title, posterUrl) {
+        "poster_card_${title.hashCode()}_${posterUrl.orEmpty().hashCode()}"
+    }
 
-    // Spring-based scale: 1.0 at rest → 1.08 when focused
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.08f else 1.0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness    = Spring.StiffnessLow,
-        ),
-        label = "posterCardScale",
+        targetValue = if (isFocused) 1.04f else 1.0f,
+        animationSpec = tween(150),
+        label = "posterScale"
     )
 
     Column(
         modifier = modifier
-            .scale(scale)
-            .width(160.dp),
+            .width(160.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clickable(onClick = onClick)
+            .onFocusChanged { isFocused = it.isFocused },
     ) {
         // ── Poster image with overlaid badges ────────────────────────────────
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .clip(RoundedCornerShape(12.dp))
-                .onFocusChanged { isFocused = it.isFocused },
+                .clip(RoundedCornerShape(12.dp)),
         ) {
             // Poster image — error/fallback shows a dark surface box instead of invisible gap
+            val context = LocalContext.current
             AsyncImage(
-                model              = posterUrl,
+                model = ImageRequest.Builder(context)
+                    .data(posterUrl)
+                    // Decode at thumbnail size — prevents GC thrashing from full-res bitmaps
+                    // in scroll lists. 150×225 px is sufficient for a 2:3 poster at list density.
+                    .size(150, 225)
+                    .diskCacheKey(posterCacheKey)
+                    .memoryCacheKey(posterCacheKey)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .networkCachePolicy(CachePolicy.ENABLED)
+                    .crossfade(false)
+                    .build(),
                 contentDescription = title,
                 modifier           = Modifier.fillMaxSize(),
                 contentScale       = ContentScale.Crop,
@@ -112,35 +132,27 @@ fun PosterCard(
                 )
             }
 
-            // ── Top-right: Rating badge ───────────────────────────────────────
+            // ── Top-right: Rating badge (solid red, world-class "IMDb" style) ─────
             if (!rating.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(8.dp)
+                        .padding(7.dp)
                         .background(
-                            color = DylandosPalette.SurfaceOverlay,
-                            shape = RoundedCornerShape(6.dp),
+                            brush = Brush.verticalGradient(
+                                listOf(Color(0xFFFF3B3B), Color(0xFFD11A1A))
+                            ),
+                            shape = RoundedCornerShape(7.dp),
                         )
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
                 ) {
-                    Row(
-                        verticalAlignment     = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Icon(
-                            imageVector        = Icons.Default.Star,
-                            contentDescription = null,
-                            modifier           = Modifier.size(12.dp),
-                            tint               = Color(0xFFFFD700),
-                        )
-                        Text(
-                            text     = rating,
-                            style    = MaterialTheme.typography.labelSmall,
-                            color    = DylandosPalette.TextPrimary,
-                            fontSize = 11.sp,
-                        )
-                    }
+                    Text(
+                        text       = rating,
+                        style      = MaterialTheme.typography.labelSmall,
+                        color      = Color.White,
+                        fontSize   = 11.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    )
                 }
             }
 

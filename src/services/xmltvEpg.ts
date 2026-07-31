@@ -4,7 +4,10 @@ import { EPGData, EPGProgram, EPGChannel, XMLTVSource } from '../types/epg';
 import { getLargeData, setLargeData } from './storage';
 
 const EPG_CACHE_FILE = 'epg-cache.json';
-const EPG_CACHE_VERSION = 2;
+// Bump whenever parsing semantics change so stale guides cannot keep old times.
+// Mirrors Android's timestamp-reconciliation release: invalidate old parsed
+// guide data so the Windows client always re-evaluates XMLTV in device time.
+const EPG_CACHE_VERSION = 5;
 
 interface EpgCacheEntry {
   sourceUrl: string;
@@ -33,17 +36,29 @@ const hashString = (str: string): string => {
 // ── XML Parser ──────────────────────────────────────────────────────────────
 
 function parseXmltvTimestamp(ts: string): string {
-  // Format: "20240115120000 +0000" → ISO 8601
-  const match = ts.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\s*([+-]\d{4})?$/);
+  // XMLTV: "20240115120000 +0000" → ISO 8601.
+  // Some providers omit the offset and use their guide's local wall-clock time.
+  // Leave that form timezone-less so Date renders it in the Windows device timezone.
+  const match = ts.trim().match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*(Z|[+-]\d{4})?$/i);
   if (!match) return ts;
-  const [, year, month, day, hour, min, sec, tz] = match;
-  const tzFormatted = tz ? `${tz.slice(0, 3)}:${tz.slice(3)}` : '+00:00';
+  const [, year, month, day, hour, min, sec = '00', tz] = match;
+  const tzFormatted = !tz ? '' : tz.toUpperCase() === 'Z' ? 'Z' : `${tz.slice(0, 3)}:${tz.slice(3)}`;
   return `${year}-${month}-${day}T${hour}:${min}:${sec}${tzFormatted}`;
 }
 
 function getTextContent(parent: Element, tagName: string): string {
   const el = parent.getElementsByTagName(tagName)[0];
   return el?.textContent?.trim() ?? '';
+}
+
+function getDisplayNames(parent: Element): string[] {
+  const names = new Set<string>();
+  const elements = parent.getElementsByTagName('display-name');
+  for (let i = 0; i < elements.length; i++) {
+    const name = elements[i]?.textContent?.trim();
+    if (name) names.add(name);
+  }
+  return Array.from(names);
 }
 
 interface EpgWorkerResponse {
@@ -56,6 +71,10 @@ interface EpgWorkerResponse {
 export function parseXmltvXml(xmlText: string): EPGData {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'text/xml');
+  const parseError = doc.getElementsByTagName('parsererror')[0];
+  if (parseError) {
+    throw new Error(`Invalid XMLTV document: ${parseError.textContent?.trim() || 'XML parse error'}`);
+  }
 
   const channels: Record<string, EPGChannel> = {};
   const programs: Record<string, EPGProgram[]> = {};
@@ -67,9 +86,11 @@ export function parseXmltvXml(xmlText: string): EPGData {
     const id = el.getAttribute('id') ?? '';
     if (!id) continue;
 
+    const aliases = getDisplayNames(el);
     channels[id] = {
       id,
-      displayName: getTextContent(el, 'display-name'),
+      displayName: aliases[0] ?? id,
+      aliases,
       icon: el.getElementsByTagName('icon')[0]?.getAttribute('src') ?? undefined,
     };
     programs[id] = [];
@@ -97,6 +118,11 @@ export function parseXmltvXml(xmlText: string): EPGData {
     };
 
     if (!programs[channelId]) programs[channelId] = [];
+    // XMLTV permits programme entries even when the optional channel metadata
+    // is omitted. Keep them matchable by their channel ID.
+    if (!channels[channelId]) {
+      channels[channelId] = { id: channelId, displayName: channelId, aliases: [channelId] };
+    }
     programs[channelId].push(program);
   }
 
@@ -170,16 +196,31 @@ export async function fetchXmltvSource(
 
     if (window.electronAPI?.net) {
       return window.electronAPI.net.fetchText(source.url, {
-        'Accept': 'application/xml, text/xml',
-      }, 120000);  // 2-minute timeout for large XMLTV files (Xtream servers can be 50MB+)
+        'Accept': 'application/xml, text/xml, application/gzip, */*',
+        'Accept-Encoding': 'gzip, deflate, identity',
+      }, 180000);  // 3-minute timeout for large / gzipped XMLTV feeds
     }
 
     const response = await fetch(source.url, {
       signal,
-      headers: { 'Accept': 'application/xml, text/xml' },
+      headers: {
+        'Accept': 'application/xml, text/xml, application/gzip, */*',
+        'Accept-Encoding': 'gzip, deflate, identity',
+      },
       cache: 'no-store',
     });
     if (!response.ok) throw new Error(`EPG fetch failed: ${response.status}`);
+
+    // Browser fetch auto-unzips Content-Encoding, but not .gz URL bodies.
+    const urlLooksGz = source.url.split('?')[0].toLowerCase().endsWith('.gz');
+    if (urlLooksGz && typeof DecompressionStream !== 'undefined') {
+      const ds = new DecompressionStream('gzip');
+      const decompressed = response.body?.pipeThrough(ds);
+      if (decompressed) {
+        return new Response(decompressed).text();
+      }
+    }
+
     return response.text();
   } catch (err: any) {
     if (err.name === 'AbortError') return null;

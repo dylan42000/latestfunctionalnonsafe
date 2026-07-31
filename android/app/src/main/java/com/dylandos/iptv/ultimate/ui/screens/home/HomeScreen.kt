@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -32,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -43,16 +45,23 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
+import androidx.compose.ui.platform.LocalContext
 import com.dylandos.iptv.ultimate.R
 import com.dylandos.iptv.ultimate.data.model.XtreamChannel
 import com.dylandos.iptv.ultimate.data.model.XtreamMovie
 import com.dylandos.iptv.ultimate.data.model.XtreamSeries
+
+import com.dylandos.iptv.ultimate.ui.navigation.navigateSafe
 import com.dylandos.iptv.ultimate.ui.navigation.Screen
 import com.dylandos.iptv.ultimate.ui.screens.settings.SettingsViewModel
 import com.dylandos.iptv.ultimate.ui.theme.*
 import com.dylandos.iptv.ultimate.ui.components.tvCardFocusable
 import com.dylandos.iptv.ultimate.BuildConfig
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 /**
  * DYLANDOS IPTV ULTIMATE — Home Screen
@@ -81,7 +90,7 @@ fun HomeScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgBase)
+            .dylandosScreenBackground()
     ) {
         LazyColumn(modifier = Modifier.fillMaxSize()) {
 
@@ -95,47 +104,46 @@ fun HomeScreen(
                 )
             }
 
-            // ── Stats bar ────────────────────────────────────────────────────
             item { HomeStatsRow(stats = stats) }
 
-            // ── Top Navigation ───────────────────────────────────────────────
-            item { HomeTopNav(navController = navController) }
-
-            item { Spacer(modifier = Modifier.height(8.dp)) }
-
-            // ── Hero Banner (Netflix-style featured movies) ───────────────────
-            if (content.featured.isNotEmpty()) {
-                item {
-                    HeroBanner(
-                        movies = content.featured,
-                        onPlay = { movie ->
-                            navController.navigate(viewModel.playMovieRoute(movie))
+            // ── Fast Firestick dashboard ─────────────────────────────────────
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = "Start Watching",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(4),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(278.dp),
+                        userScrollEnabled = false
+                    ) {
+                        items(quickAccessItems) { item ->
+                            QuickAccessCard(item = item, onClick = { navController.navigateSafe(item.route) })
                         }
-                    )
-                }
-                item { Spacer(modifier = Modifier.height(16.dp)) }
-            }
-
-            // ── Content Rails ────────────────────────────────────────────────
-            if (content.topMovies.isNotEmpty()) {
-                item {
-                    ContentRailLabel(label = "🎬 Top Rated Movies")
-                    MovieRail(
-                        movies = content.topMovies,
-                        onPlay = { navController.navigate(viewModel.playMovieRoute(it)) }
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
+                    }
                 }
             }
 
             if (content.liveNow.isNotEmpty()) {
                 item {
-                    ContentRailLabel(label = "📡 Live Now")
+                    ContentRailLabel(label = "Live TV")
                     LiveRail(
                         channels = content.liveNow,
                         onPlay = { ch ->
                             viewModel.setLiveZapForRail(content.liveNow, ch)
-                            navController.navigate(
+                            navController.navigateSafe(
                                 Screen.Player.createRoute("live", ch.streamId.toString(), "ts")
                             )
                         }
@@ -144,63 +152,33 @@ fun HomeScreen(
                 }
             }
 
+            if (content.topMovies.isNotEmpty()) {
+                item {
+                    ContentRailLabel(label = "Movies")
+                    MovieRail(
+                        movies = content.topMovies,
+                        onPlay = { navController.navigateSafe(viewModel.playMovieRoute(it)) }
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
+            }
+
             if (content.topSeries.isNotEmpty()) {
                 item {
-                    ContentRailLabel(label = "📺 Top Series")
+                    ContentRailLabel(label = "Series")
                     SeriesRail(
                         series = content.topSeries,
                         onPlay = { s ->
                             viewModel.playSeriesFromRail(
                                 s,
-                                onRoute = { navController.navigate(it) }
+                                onRoute = { navController.navigateSafe(it) }
                             )
                         }
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                 }
             }
-
-            if (content.recentMovies.isNotEmpty()) {
-                item {
-                    ContentRailLabel(label = "🆕 Recently Added")
-                    MovieRail(
-                        movies = content.recentMovies,
-                        onPlay = { navController.navigate(viewModel.playMovieRoute(it)) }
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-            }
-
-            // ── Quick Access Grid ─────────────────────────────────────────────
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 8.dp)
-                ) {
-                    Text(
-                        text = "Quick Access",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TextSecondary,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(bottom = 12.dp)
-                    )
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(4),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(300.dp),   // 2 full rows of Quick Access cards (was 200; bottom row clipped on TV)
-                        userScrollEnabled = false
-                    ) {
-                        items(quickAccessItems) { item ->
-                            QuickAccessCard(item = item, onClick = { navController.navigate(item.route) })
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(24.dp))
-            }
+            item { Spacer(modifier = Modifier.height(24.dp)) }
         }
     }
 }
@@ -213,26 +191,36 @@ private fun HeroBanner(
     onPlay: (XtreamMovie) -> Unit
 ) {
     var currentIndex by remember { mutableIntStateOf(0) }
-    val pagerState = rememberLazyListState()
+    // Track focus on the banner Play button — pause auto-rotation while focused
+    var isBannerFocused by remember { mutableStateOf(false) }
 
-    // Auto-scroll every 5 seconds
+    // Auto-scroll every 5 seconds, paused when banner Play button has focus
     LaunchedEffect(movies.size) {
         while (movies.size > 1) {
             delay(5000)
-            currentIndex = (currentIndex + 1) % movies.size
-            pagerState.animateScrollToItem(currentIndex)
+            if (!isBannerFocused) {
+                currentIndex = (currentIndex + 1) % movies.size
+            }
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(240.dp)
+            .height(286.dp)
     ) {
         // Featured movie poster as background
         val movie = movies.getOrElse(currentIndex) { movies.first() }
+        val context = LocalContext.current
         AsyncImage(
-            model = movie.streamIcon,
+            model = ImageRequest.Builder(context)
+                .data(movie.streamIcon)
+                .crossfade(true)
+                .size(640, 360)
+                .memoryCachePolicy(CachePolicy.ENABLED)
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .diskCacheKey("hero_banner_${movie.streamId}")
+                .build(),
             contentDescription = movie.name,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
@@ -242,9 +230,20 @@ private fun HeroBanner(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(Color(0xF205070B), Color(0xB5070A10), BgBase.copy(alpha = 0.24f)),
+                        startX = 0f,
+                        endX = 860f
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
                     Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, BgBase.copy(alpha = 0.92f)),
-                        startY = 80f
+                        colors = listOf(Color.Transparent, BgBase.copy(alpha = 0.96f)),
+                        startY = 120f
                     )
                 )
         )
@@ -252,11 +251,20 @@ private fun HeroBanner(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(horizontal = 24.dp, vertical = 16.dp)
+                .fillMaxWidth(0.62f)
+                .padding(horizontal = 28.dp, vertical = 22.dp)
         ) {
             Text(
+                text = "FEATURED",
+                color = Accent,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 1.5.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
                 text = movie.name,
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.headlineMedium,
                 color = TextPrimary,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 2,
@@ -277,9 +285,11 @@ private fun HeroBanner(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(12.dp))
             val interactionSource = remember { MutableInteractionSource() }
             val isFocused by interactionSource.collectIsFocusedAsState()
+            // Feed focus state into banner so auto-scroll pauses while focused
+            SideEffect { isBannerFocused = isFocused }
             Surface(
                 shape = RoundedCornerShape(6.dp),
                 color = if (isFocused) Accent else AccentSurface,
@@ -289,7 +299,7 @@ private fun HeroBanner(
                     .then(if (isFocused) Modifier.border(2.dp, AccentBright, RoundedCornerShape(6.dp)) else Modifier)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -389,11 +399,14 @@ private fun MoviePosterCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(if (isFocused) 1.08f else 1f, animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy), label = "scale")
+    val scale by animateFloatAsState(if (isFocused) 1.04f else 1f, animationSpec = tween(150), label = "scale")
     Column(
         modifier = Modifier
             .width(110.dp)
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .then(if (isFocused) Modifier.border(2.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
@@ -405,8 +418,14 @@ private fun MoviePosterCard(
                 .clip(RoundedCornerShape(8.dp))
                 .background(BgSurface2)
         ) {
+            val context = LocalContext.current
             AsyncImage(
-                model = posterUrl,
+                model = ImageRequest.Builder(context)
+                    .data(posterUrl)
+                    // PERF: Decode at rail thumbnail size to prevent GC thrashing.
+                    .size(110, 155)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .build(),
                 contentDescription = name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -444,11 +463,14 @@ private fun MoviePosterCard(
 private fun ChannelCard(name: String, logoUrl: String?, onClick: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(if (isFocused) 1.08f else 1f, animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy), label = "scale")
+    val scale by animateFloatAsState(if (isFocused) 1.04f else 1f, animationSpec = tween(150), label = "scale")
     Column(
         modifier = Modifier
             .width(90.dp)
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .then(if (isFocused) Modifier.border(2.dp, Accent, RoundedCornerShape(8.dp)) else Modifier),
@@ -462,8 +484,15 @@ private fun ChannelCard(name: String, logoUrl: String?, onClick: () -> Unit) {
             contentAlignment = Alignment.Center
         ) {
             if (!logoUrl.isNullOrBlank()) {
+                val context = LocalContext.current
                 AsyncImage(
-                    model = logoUrl,
+                    model = ImageRequest.Builder(context)
+                        .data(logoUrl)
+                        .crossfade(false)
+                        .size(80, 80)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .build(),
                     contentDescription = name,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -503,86 +532,104 @@ private fun HomeHeader(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(80.dp)
-            .background(
-                Brush.verticalGradient(colors = listOf(BgSurface2, BgBase))
-            )
-            .padding(horizontal = 24.dp, vertical = 12.dp)
+            .height(92.dp)
+            .padding(horizontal = 28.dp, vertical = 14.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxSize(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Logo + app name
+            // Logo + app name — clean typographic wordmark
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                // Brand emblem (drawable-nodpi/ic_brand_emblem.png + vector launcher)
                 Image(
                     painter = painterResource(id = R.drawable.ic_brand_emblem),
                     contentDescription = "DYLANDOS IPTV Logo",
-                    modifier = Modifier.size(44.dp)
+                    modifier = Modifier.size(40.dp)
                 )
-                Column {
+                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "DYLANDOS",
+                        text = "DYLANDOS IPTV",
                         style = MaterialTheme.typography.titleLarge,
-                        color = Accent,
+                        color = TextPrimary,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 2.sp
+                        letterSpacing = 1.5.sp
                     )
                     Text(
-                        text = "IPTV ULTIMATE",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = "ULTIMATE",
+                        style = MaterialTheme.typography.labelMedium,
                         color = TextSecondary,
-                        letterSpacing = 1.sp
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 3.sp,
+                        modifier = Modifier.padding(bottom = 3.dp)
                     )
                 }
             }
-            // Right side: account chip + version badge
+            // Right side: search · notifications · account · settings
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Account switcher chip — tap to go to Settings > Account
-                if (activeAccountName != null) {
-                    val interactionSource = remember { MutableInteractionSource() }
-                    val isFocused by interactionSource.collectIsFocusedAsState()
-                    Surface(
-                        color = if (isFocused) AccentSurface else Color(0x18FFFFFF),
-                        shape = RoundedCornerShape(6.dp),
-                        border = if (isFocused) BorderStroke(1.5.dp, Accent) else null,
-                        modifier = Modifier
-                            .focusable(interactionSource = interactionSource)
-                            .clickable(interactionSource = interactionSource, indication = null) {
-                                navController.navigate(Screen.Settings.route)
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.AccountCircle, null, tint = Accent, modifier = Modifier.size(14.dp))
-                            Text(
-                                text = activeAccountName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Accent,
-                                maxLines = 1
-                            )
-                        }
-                    }
+                HeaderIconButton(Icons.Default.Search, "Search") {
+                    navController.navigateSafe(Screen.Search.route)
                 }
-                Surface(
-                    color = AccentSurface,
-                    shape = RoundedCornerShape(4.dp)
-                ) {
-                    Text(
-                        text = "v${BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Accent,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                HeaderIconButton(Icons.Default.Notifications, "Notifications", badgeCount = 0) {
+                    navController.navigateSafe(Screen.Settings.route)
                 }
+                HeaderIconButton(Icons.Default.AccountCircle, activeAccountName ?: "Account") {
+                    navController.navigateSafe(Screen.Settings.route)
+                }
+                HeaderIconButton(Icons.Default.Settings, "Settings") {
+                    navController.navigateSafe(Screen.Settings.route)
+                }
+            }
+        }
+    }
+}
+
+/** Round, focus-aware header icon button used in the Home top bar. */
+@Composable
+private fun HeaderIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    badgeCount: Int = 0,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    Box(contentAlignment = Alignment.TopEnd) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(if (isFocused) Color(0x33FFFFFF) else Color(0x14FFFFFF))
+                .then(if (isFocused) Modifier.border(1.5.dp, DylandosPalette.Cyan, CircleShape) else Modifier)
+                .focusable(interactionSource = interactionSource)
+                .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = if (isFocused) DylandosPalette.Cyan else TextSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        if (badgeCount > 0) {
+            Box(
+                modifier = Modifier
+                    .padding(2.dp)
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFFF3B5C)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = badgeCount.coerceAtMost(99).toString(),
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }
@@ -595,40 +642,51 @@ private fun HomeStatsRow(stats: HomeStats) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(BgSurface)
-            .padding(horizontal = 24.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(32.dp),
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         StatItem(
             icon = Icons.Default.Tv,
-            label = "LIVE CHANNELS",
+            label = "CHANNELS",
             count = stats.liveChannels,
-            isLoading = stats.isLoading,
-            color = Accent
+            isLoading = stats.liveLoading,
+            color = Color(0xFFFF3B5C),   // red tile
+            modifier = Modifier.weight(1f)
         )
         StatItem(
-            icon = Icons.Default.Movie,
+            icon = Icons.Default.PlayCircleFilled,
             label = "MOVIES",
             count = stats.movies,
-            isLoading = stats.isLoading,
-            color = StatusSuccess
+            isLoading = stats.moviesLoading,
+            color = Color(0xFF8B5CF6),   // purple tile
+            modifier = Modifier.weight(1f)
         )
         StatItem(
             icon = Icons.Default.Theaters,
             label = "TV SERIES",
             count = stats.series,
-            isLoading = stats.isLoading,
-            color = StatusInfo
+            isLoading = stats.seriesLoading,
+            color = Color(0xFF3B9EFF),   // blue tile
+            modifier = Modifier.weight(1f)
         )
         // Show error hint if stats failed (non-intrusive)
         if (stats.error != null) {
-            Text(
-                text = "⚠ ${stats.error}",
-                color = StatusWarning,
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.weight(1f)
-            )
+            Surface(
+                color = Color(0x22FFAA00),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.4f)),
+                modifier = Modifier.weight(1.2f)
+            ) {
+                Text(
+                    text = stats.error,
+                    color = StatusWarning,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                )
+            }
         }
     }
 }
@@ -639,37 +697,134 @@ private fun StatItem(
     label: String,
     count: Int,
     isLoading: Boolean,
-    color: Color
+    color: Color,
+    modifier: Modifier = Modifier
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Surface(
+        color = Color(0xFF14141F).copy(alpha = 0.92f),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.22f)),
+        modifier = modifier.heightIn(min = 84.dp)
     ) {
-        Icon(imageVector = icon, contentDescription = label, tint = color, modifier = Modifier.size(18.dp))
-        Column {
-            if (isLoading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(14.dp),
-                    color = color,
-                    strokeWidth = 2.dp
-                )
-            } else {
-                Text(
-                    text = "%,d".format(count),
-                    color = color,
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.titleMedium
-                )
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(color.copy(alpha = 0.30f), color.copy(alpha = 0.12f))
+                        )
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(imageVector = icon, contentDescription = label, tint = color, modifier = Modifier.size(26.dp))
             }
-            Text(
-                text = label,
-                color = TextTertiary,
-                style = MaterialTheme.typography.labelSmall,
-                letterSpacing = 0.5.sp
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = label,
+                    color = TextSecondary,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.5.sp
+                )
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = color,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text(
+                        text = "%,d".format(count),
+                        color = TextPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 26.sp,
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                }
+            }
         }
     }
 }
+
+@Composable
+private fun HomeSystemPulseRow() {
+    val pulseItems = remember {
+        listOf(
+            SystemPulseItem(Icons.Default.PlayCircle, "LibVLC Player", "Media3 backup", AccentBlue),
+            SystemPulseItem(Icons.Default.FiberDvr, "DVR", "Foreground service", StatusError),
+            SystemPulseItem(Icons.Default.Replay10, "Timeshift", "Live rewind ready", StatusInfo),
+            SystemPulseItem(Icons.Default.Keyboard, "Fire TV", "Remote mapped", StatusSuccess)
+        )
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.horizontalGradient(
+                    listOf(BgBase, BgBabyBlue.copy(alpha = 0.82f), BgBase)
+                )
+            )
+            .padding(horizontal = 24.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        pulseItems.forEach { item ->
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(54.dp),
+                color = item.color.copy(alpha = 0.10f),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, item.color.copy(alpha = 0.32f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(item.color.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(item.icon, item.title, tint = item.color, modifier = Modifier.size(18.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.title,
+                            color = TextPrimary,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = item.subtitle,
+                            color = TextTertiary,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class SystemPulseItem(
+    val icon: ImageVector,
+    val title: String,
+    val subtitle: String,
+    val color: Color
+)
 
 // ── Top Navigation Row ─────────────────────────────────────────────────────────
 
@@ -695,7 +850,7 @@ private fun HomeTopNav(navController: NavController) {
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         items(navItems) { item ->
-            TopNavButton(item = item, onClick = { navController.navigate(item.route) })
+            TopNavButton(item = item, onClick = { navController.navigateSafe(item.route) })
         }
     }
 }
@@ -705,21 +860,24 @@ private fun TopNavButton(item: QuickAccessItem, onClick: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.12f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+        targetValue = if (isFocused) 1.04f else 1f,
+        animationSpec = tween(150),
         label = "navScale"
     )
     Surface(
         shape = RoundedCornerShape(6.dp),
         color = if (isFocused) FocusBgStrong else Color.Transparent,
         modifier = Modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .then(
                 if (isFocused) Modifier.border(2.5.dp, Accent, RoundedCornerShape(6.dp))
                 else Modifier
             )
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .focusable(interactionSource = interactionSource)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -753,12 +911,17 @@ private fun QuickAccessCard(item: QuickAccessItem, onClick: () -> Unit) {
             .aspectRatio(1.6f)
             .tvCardFocusable(),
         colors = CardDefaults.cardColors(containerColor = BgSurface2),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(8.dp),
         border = CardDefaults.outlinedCardBorder().copy(width = 0.dp)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(
+                    Brush.linearGradient(
+                        listOf(BgSurface2, BgSurface3.copy(alpha = 0.88f))
+                    )
+                )
                 .padding(14.dp)
         ) {
             Column(

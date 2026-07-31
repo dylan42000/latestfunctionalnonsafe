@@ -9,6 +9,7 @@ import {
   Heart,
   Film,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { XtreamMovie, XtreamCategory } from '../types/xtream';
 import { useWorkerFilter } from '../hooks/useWorkerFilter';
@@ -23,6 +24,11 @@ interface MoviesPageProps {
   categories: XtreamCategory[];
   favorites: string[];
   settings: AppSettings;
+  activeCategoryId?: string | null;
+  isCategoryLoading?: boolean;
+  catalogStale?: boolean;
+  onCategoryChange?: (categoryId: string) => void;
+  onRefreshCategory?: (categoryId: string) => void;
   onPlayMovie: (movie: XtreamMovie) => void;
   onToggleFavorite: (id: string) => void;
 }
@@ -32,7 +38,8 @@ const MovieCard: React.FC<{
   isFavorite: boolean;
   onPlay: () => void;
   onToggleFav: () => void;
-}> = ({ movie, isFavorite, onPlay, onToggleFav }) => {
+  onHover?: () => void;
+}> = ({ movie, isFavorite, onPlay, onToggleFav, onHover }) => {
   const posterUrl = useLogoUrl(movie.stream_icon || '');
   const [posterFailed, setPosterFailed] = useState(false);
 
@@ -48,6 +55,7 @@ const MovieCard: React.FC<{
       className="group relative rounded-xl overflow-hidden bg-white/[0.03] border border-white/[0.06]
         hover:border-white/10 transition-all cursor-pointer h-full"
       onClick={onPlay}
+      onMouseEnter={onHover}
     >
       {/* Poster */}
       <div className="aspect-[2/3] bg-white/[0.02] overflow-hidden">
@@ -121,29 +129,68 @@ const MovieCard: React.FC<{
   );
 };
 
+const posterGridSizes = {
+  standard: { columnWidth: 180, rowHeight: 320 },
+  large: { columnWidth: 220, rowHeight: 380 },
+  'extra-large': { columnWidth: 260, rowHeight: 440 },
+} as const;
+
 export const MoviesPage: React.FC<MoviesPageProps> = ({
   movies,
   categories,
   favorites,
   settings,
+  activeCategoryId = null,
+  isCategoryLoading = false,
+  catalogStale = false,
+  onCategoryChange,
+  onRefreshCategory,
   onPlayMovie,
   onToggleFavorite,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(activeCategoryId);
   const [showCategories, setShowCategories] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [spotlightMovie, setSpotlightMovie] = useState<XtreamMovie | null>(null);
 
+  React.useEffect(() => {
+    if (activeCategoryId && activeCategoryId !== selectedCategoryId) {
+      setSelectedCategoryId(activeCategoryId);
+    }
+  }, [activeCategoryId, selectedCategoryId]);
+
+  React.useEffect(() => {
+    if (!selectedCategoryId && categories[0]?.category_id) {
+      const first = String(categories[0].category_id);
+      setSelectedCategoryId(first);
+      onCategoryChange?.(first);
+    }
+  }, [categories, selectedCategoryId, onCategoryChange]);
+
+  const selectCategory = useCallback((categoryId: string) => {
+    setSelectedCategoryId(categoryId);
+    setShowCategories(false);
+    onCategoryChange?.(categoryId);
+  }, [onCategoryChange]);
+
+  // Category is server-scoped — only search within the loaded window
   const { filtered: filteredMovies, isFiltering } = useWorkerFilter(
     movies,
     searchQuery,
-    selectedCategoryId
+    null
   );
 
   const selectedCategory = useMemo(
     () => categories.find(c => c.category_id === selectedCategoryId),
     [categories, selectedCategoryId]
   );
+
+  const gridSize = posterGridSizes[settings.mediaPosterSize ?? 'large'];
+
+  const activeSpotlight = spotlightMovie && filteredMovies.some(m => m.stream_id === spotlightMovie.stream_id)
+    ? spotlightMovie
+    : filteredMovies[0] ?? null;
 
   // Stable card renderer for VirtualContentGrid — declared before any hook that references it
   const renderMovieCard = useCallback(
@@ -153,19 +200,44 @@ export const MoviesPage: React.FC<MoviesPageProps> = ({
         isFavorite={favorites.includes(String(movie.stream_id))}
         onPlay={() => onPlayMovie(movie)}
         onToggleFav={() => onToggleFavorite(String(movie.stream_id))}
+        onHover={() => setSpotlightMovie(movie)}
       />
     ),
     [favorites, onPlayMovie, onToggleFavorite]
   );
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden">
+    <div className="flex-1 flex flex-col overflow-hidden relative">
+      {activeSpotlight?.stream_icon && (
+        <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden">
+          <img
+            src={activeSpotlight.stream_icon}
+            alt=""
+            className="absolute inset-0 w-full h-full object-cover opacity-20 scale-110 blur-[2px] transition-opacity duration-500"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-black/70 via-black/85 to-black" />
+        </div>
+      )}
+
       {/* Header */}
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-white/[0.06]">
+      <div className="relative z-10 flex items-center gap-3 px-4 py-3 border-b border-white/[0.06]">
         <h2 className="text-white font-semibold text-lg">Movies</h2>
         <span className="text-white/30 text-xs">
           {filteredMovies.length} total
         </span>
+        {catalogStale && selectedCategoryId && (
+          <button
+            onClick={() => onRefreshCategory?.(selectedCategoryId)}
+            disabled={isCategoryLoading}
+            className="flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-medium
+              border border-amber-500/30 bg-amber-500/10 text-amber-300
+              hover:bg-amber-500/20 disabled:opacity-50 transition-colors"
+            title="Category cache is stale — refresh from server"
+          >
+            <RefreshCw size={10} className={isCategoryLoading ? 'animate-spin' : ''} />
+            Stale · Refresh
+          </button>
+        )}
 
         <div className="flex-1" />
 
@@ -191,28 +263,20 @@ export const MoviesPage: React.FC<MoviesPageProps> = ({
               rounded-xl text-sm"
           >
             <span className={selectedCategory ? 'text-white' : 'text-white/40'}>
-              {selectedCategory?.category_name || 'All'}
+              {selectedCategory?.category_name || 'Select category'}
+              {isCategoryLoading ? '…' : ''}
             </span>
             <ChevronDown size={14} className="text-white/30" />
           </button>
           {showCategories && (
             <div className="absolute z-50 top-full mt-1 right-0 w-56 max-h-60 overflow-y-auto
               bg-[#12121e] border border-white/10 rounded-xl shadow-2xl">
-              <button
-                onClick={() => { setSelectedCategoryId(null); setShowCategories(false); }}
-                className="w-full text-left px-3 py-2 text-sm text-white/60 hover:bg-white/[0.04]"
-              >
-                All Categories
-              </button>
               {categories.map(cat => (
                 <button
                   key={cat.category_id}
-                  onClick={() => {
-                    setSelectedCategoryId(cat.category_id);
-                    setShowCategories(false);
-                  }}
+                  onClick={() => selectCategory(String(cat.category_id))}
                   className={`w-full text-left px-3 py-2 text-sm hover:bg-white/[0.04] ${
-                    selectedCategoryId === cat.category_id ? 'text-cyan-400' : 'text-white/60'
+                    String(selectedCategoryId) === String(cat.category_id) ? 'text-cyan-400' : 'text-white/60'
                   }`}
                 >
                   {cat.category_name}
@@ -243,8 +307,48 @@ export const MoviesPage: React.FC<MoviesPageProps> = ({
         </div>
       </div>
 
+      {activeSpotlight && !isFiltering && (
+        <div className="relative z-10 mx-4 mt-3 mb-1 flex items-end gap-4 rounded-2xl overflow-hidden
+          border border-white/[0.08] bg-black/40 backdrop-blur-sm min-h-[110px]">
+          <div className="absolute inset-0 opacity-40">
+            {activeSpotlight.stream_icon && (
+              <img src={activeSpotlight.stream_icon} alt="" className="w-full h-full object-cover" />
+            )}
+            <div className="absolute inset-0 bg-gradient-to-r from-black via-black/80 to-transparent" />
+          </div>
+          <div className="relative flex items-center gap-4 p-4 w-full">
+            <div className="w-14 h-20 rounded-lg overflow-hidden bg-white/5 shrink-0 border border-white/10">
+              {activeSpotlight.stream_icon ? (
+                <img src={activeSpotlight.stream_icon} alt="" className="w-full h-full object-cover" />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center">
+                  <Film size={20} className="text-white/20" />
+                </div>
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-cyan-300/80 text-[10px] font-bold uppercase tracking-widest mb-0.5">
+                Spotlight
+              </p>
+              <h3 className="text-white text-lg font-bold truncate">{activeSpotlight.name}</h3>
+              <p className="text-white/40 text-xs mt-0.5">
+                {activeSpotlight.rating ? `★ ${Number(activeSpotlight.rating).toFixed(1)}` : 'Ready to play'}
+                {selectedCategory ? ` · ${selectedCategory.category_name}` : ''}
+              </p>
+            </div>
+            <button
+              onClick={() => onPlayMovie(activeSpotlight)}
+              className="shrink-0 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-black
+                text-sm font-bold hover:bg-white/90 transition-colors"
+            >
+              <Play size={14} className="fill-black" /> Play
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Content */}
-      <div className="flex-1 overflow-hidden">
+      <div className="relative z-10 flex-1 overflow-hidden">
         {isFiltering && (
           <div className="flex items-center justify-center py-8">
             <Loader2 size={24} className="text-cyan-400 animate-spin" />
@@ -263,9 +367,9 @@ export const MoviesPage: React.FC<MoviesPageProps> = ({
             <VirtualContentGrid
               items={filteredMovies}
               renderCard={renderMovieCard}
-              columnWidth={180}
-              rowHeight={320}
-              gap={12}
+              columnWidth={gridSize.columnWidth}
+              rowHeight={gridSize.rowHeight}
+              gap={14}
             />
           </div>
         )}
@@ -276,6 +380,7 @@ export const MoviesPage: React.FC<MoviesPageProps> = ({
               <button
                 key={movie.stream_id}
                 onClick={() => onPlayMovie(movie)}
+                onMouseEnter={() => setSpotlightMovie(movie)}
                 className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl
                   hover:bg-white/[0.04] transition-all"
               >

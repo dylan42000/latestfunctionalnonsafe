@@ -29,6 +29,9 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.dylandos.iptv.ultimate.ui.theme.DylandosGold
 import com.dylandos.iptv.ultimate.ui.theme.DylandosRed
+import com.dylandos.iptv.ultimate.ui.focus.dylandosFocusGroup
+import com.dylandos.iptv.ultimate.ui.focus.isRemoteConfirmKey
+import androidx.compose.ui.input.key.onKeyEvent
 
 /**
  * DYLANDOS IPTV ULTIMATE — DVR Storage Picker Screen
@@ -49,6 +52,7 @@ fun DvrStoragePickerScreen(
     viewModel: DvrStorageViewModel = hiltViewModel()
 ) {
     val options     by viewModel.options.collectAsState()
+    val selectedOption by viewModel.selectedOption.collectAsState()
     val isScanning  by viewModel.isScanning.collectAsState()
     var showFireOsDialog by remember { mutableStateOf(false) }
 
@@ -63,12 +67,15 @@ fun DvrStoragePickerScreen(
         FireOsUsbSetupDialog(
             isFireOs     = isFireOsDevice(),
             onDismiss    = { showFireOsDialog = false; viewModel.scanStorage() },
-            onUseInternalPath = {
-                showFireOsDialog = false
-                options.filterIsInstance<DvrStorageOption.AppPrivateInternal>()
-                    .firstOrNull()
-                    ?.let { onSelected(it) }
-            }
+                onUseInternalPath = {
+                    showFireOsDialog = false
+                    options.filterIsInstance<DvrStorageOption.AppPrivateInternal>()
+                        .firstOrNull()
+                        ?.let {
+                            viewModel.selectOption(it)
+                            onSelected(it)
+                        }
+                }
         )
     }
 
@@ -126,8 +133,10 @@ fun DvrStoragePickerScreen(
 
             // ── Options list ──────────────────────────────────────────────────
             LazyColumn(
-                modifier            = Modifier.weight(1f),
-                contentPadding      = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .dylandosFocusGroup(trapExit = false),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 // OTG / external options first
@@ -148,8 +157,9 @@ fun DvrStoragePickerScreen(
                             icon     = Icons.Default.Usb,
                             title    = option.label,
                             subtitle = "OTG • Free: ${"%.1f".format(option.freeSpaceGB)} GB",
-                            badge    = "RECOMMENDED",
+                            badge    = if (selectedOption?.persistedStorageValue() == option.persistedStorageValue()) "ACTIVE USB" else "RECOMMENDED",
                             badgeColor = DylandosGold,
+                            isSelected = selectedOption?.persistedStorageValue() == option.persistedStorageValue(),
                             onClick  = { viewModel.selectOption(option); onSelected(option) }
                         )
                     }
@@ -162,6 +172,9 @@ fun DvrStoragePickerScreen(
                             icon     = Icons.Default.SdCard,
                             title    = option.label,
                             subtitle = "External • Free: ${"%.1f".format(option.freeSpaceGB)} GB",
+                            badge    = if (selectedOption?.persistedStorageValue() == option.persistedStorageValue()) "ACTIVE" else null,
+                            badgeColor = DylandosGold,
+                            isSelected = selectedOption?.persistedStorageValue() == option.persistedStorageValue(),
                             onClick  = { viewModel.selectOption(option); onSelected(option) }
                         )
                     }
@@ -176,6 +189,9 @@ fun DvrStoragePickerScreen(
                             title    = "Internal Storage",
                             subtitle = "Device • Free: ${"%.1f".format(option.freeSpaceGB)} GB" +
                                        if (option.freeSpaceGB < 1f) "  ⚠ Low" else "",
+                            badge    = if (selectedOption?.persistedStorageValue() == option.persistedStorageValue()) "ACTIVE" else null,
+                            badgeColor = DylandosGold,
+                            isSelected = selectedOption?.persistedStorageValue() == option.persistedStorageValue(),
                             onClick  = { viewModel.selectOption(option); onSelected(option) }
                         )
                     }
@@ -189,6 +205,9 @@ fun DvrStoragePickerScreen(
                             icon     = Icons.Default.FolderSpecial,
                             title    = option.label,
                             subtitle = "SAF custom folder",
+                            badge    = if (selectedOption?.persistedStorageValue() == option.persistedStorageValue()) "ACTIVE" else null,
+                            badgeColor = DylandosGold,
+                            isSelected = selectedOption?.persistedStorageValue() == option.persistedStorageValue(),
                             onClick  = { viewModel.selectOption(option); onSelected(option) }
                         )
                     }
@@ -273,6 +292,7 @@ private fun StorageOptionCard(
     subtitle: String,
     badge: String? = null,
     badgeColor: Color = MaterialTheme.colorScheme.primary,
+    isSelected: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
@@ -284,15 +304,24 @@ private fun StorageOptionCard(
         enabled           = enabled,
         modifier          = Modifier
             .fillMaxWidth()
-            .focusable(interactionSource = interactionSource),
+            .focusable(interactionSource = interactionSource)
+            .onKeyEvent { event ->
+                if (enabled && event.isRemoteConfirmKey()) {
+                    onClick()
+                    true
+                } else false
+            },
         colors            = CardDefaults.cardColors(
-            containerColor = if (isFocused)
+            containerColor = if (isFocused || isSelected)
                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
             else
                 MaterialTheme.colorScheme.surfaceVariant
         ),
-        border            = if (isFocused)
-            BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+        border            = if (isFocused || isSelected)
+            BorderStroke(
+                if (isFocused) 2.dp else 1.dp,
+                if (isSelected) badgeColor else MaterialTheme.colorScheme.primary
+            )
         else
             null
     ) {

@@ -15,6 +15,8 @@ export interface EPGProgram {
 export interface EPGChannel {
   id: string;
   displayName: string;
+  /** XMLTV feeds may provide several display-name aliases for one channel. */
+  aliases?: string[];
   icon?: string;
 }
 

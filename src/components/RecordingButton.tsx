@@ -37,6 +37,7 @@ export const RecordingButton: React.FC<RecordingButtonProps> = ({
   const [programTitle, setProgramTitle] = useState('');
   const [isStarting, setIsStarting] = useState(false);
   const [error, setError] = useState('');
+  const [recordingId, setRecordingId] = useState<string | null>(null);
 
   const sizeClasses = {
     sm: 'w-7 h-7',
@@ -52,7 +53,11 @@ export const RecordingButton: React.FC<RecordingButtonProps> = ({
 
   const handleQuickRecord = useCallback(async () => {
     if (isRecording) {
-      // Stop recording logic would go here
+      if (recordingId) {
+        await window.electronAPI?.invoke?.('dvr:stop', recordingId);
+      }
+      setRecordingId(null);
+      setIsRecording(false);
       return;
     }
 
@@ -75,6 +80,15 @@ export const RecordingButton: React.FC<RecordingButtonProps> = ({
     setError('');
 
     try {
+      const status = await window.electronAPI?.invoke?.('dvr:status');
+      if (status && status.ffmpegAvailable === false) {
+        throw new Error('FFmpeg not available — cannot start recording');
+      }
+      if (status && typeof status.activeCount === 'number' && typeof status.maxConcurrent === 'number'
+        && status.activeCount >= status.maxConcurrent) {
+        throw new Error(`Max concurrent recordings reached (${status.activeCount}/${status.maxConcurrent})`);
+      }
+
       const title = programTitle.trim()
         || vodSource?.title
         || program?.title
@@ -93,10 +107,8 @@ export const RecordingButton: React.FC<RecordingButtonProps> = ({
       }
 
       setIsRecording(true);
+      setRecordingId(result.recordingId || null);
       setShowDialog(false);
-      
-      // Auto-dismiss after 3 seconds
-      setTimeout(() => setIsRecording(false), 3000);
     } catch (err: any) {
       setError(err.message || 'Failed to start recording');
     } finally {

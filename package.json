@@ -1,6 +1,6 @@
 {
   "name": "dylandos-iptv-ultimate",
-  "version": "1.0.0",
+  "version": "4.8.1",
   "description": "DYLANDOS IPTV ULTIMATE — World-Class IPTV Player for Windows",
   "main": "electron/main.cjs",
   "author": "Dylandos",
@@ -72,7 +72,14 @@
         "nsis",
         "portable"
       ],
-      "icon": "resources/icon.ico"
+      "icon": "resources/icon.ico",
+      "signingHashAlgorithms": [
+        "sha256"
+      ],
+      "signDlls": false,
+      "rfc3161TimeStampServer": "http://timestamp.digicert.com",
+      "publisherName": [],
+      "verifyUpdateCodeSignature": false
     },
     "nsis": {
       "oneClick": false,

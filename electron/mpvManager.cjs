@@ -26,11 +26,20 @@ const DEFAULT_LIVE_USER_AGENT = 'IPTVSmartersPro';
 
 // --- Helpers -----------------------------------------------------------------
 function hexToMpvColor(hex) {
-  const clean = hex.replace('#', '');
+  const clean = String(hex || '#ffffff').replace('#', '').trim();
+  if (!/^[0-9a-f]{6}$/i.test(clean)) {
+    return '1.000/1.000/1.000/1.0';
+  }
   const r = parseInt(clean.slice(0, 2), 16) / 255;
   const g = parseInt(clean.slice(2, 4), 16) / 255;
   const b = parseInt(clean.slice(4, 6), 16) / 255;
   return `${r.toFixed(3)}/${g.toFixed(3)}/${b.toFixed(3)}/1.0`;
+}
+
+function clampNumber(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
 }
 
 function resolveMpvBinary() {
@@ -71,6 +80,11 @@ class MPVManager {
     this._reconnAttempts   = 0;
     this._maxReconnAttempts = 10;
     this._baseReconnDelay  = 2000;
+    // Zap load generation — ignore stale async loads from fast channel switches
+    this._loadGeneration   = 0;
+    /** One soft hwdec→software retry per stream URL (HEVC/decode failures). */
+    this._softFallbackTried = new Set();
+    this._timeshiftEnabled = true;
   }
 
   attachWindow(win) { this._win = win; }
@@ -260,6 +274,8 @@ class MPVManager {
         pause:            status.pause                    ?? false,
         volume:           status.volume                   ?? 100,
         mute:             status.mute                     ?? false,
+        timeshiftEnabled: this._timeshiftEnabled === true,
+        streamType:       this.currentStreamType,
       });
     });
   }
@@ -271,29 +287,34 @@ class MPVManager {
       return;
     }
     this._clearReconnTimer();
+    this._reconnAttempts = 0;
+    const loadGen = ++this._loadGeneration;
     this.currentStreamUrl  = url;
     this.currentStreamType = 'live';
 
     const merged  = { ...this._settings, ...settings };
     const preset  = merged.liveBufferPreset ?? 'medium';
     const bufMap  = {
-      low:    { cacheSecs: 6,  maxBytes: '64MiB',  backBytes: '24MiB',  readaheadSecs: 6  },
-      medium: { cacheSecs: 12, maxBytes: '128MiB', backBytes: '48MiB',  readaheadSecs: 12 },
-      high:   { cacheSecs: 24, maxBytes: '256MiB', backBytes: '96MiB',  readaheadSecs: 24 },
+      low:    { cacheSecs: 10, maxBytes: '96MiB',  backBytes: '48MiB',  readaheadSecs: 8  },
+      medium: { cacheSecs: 20, maxBytes: '192MiB', backBytes: '96MiB',  readaheadSecs: 14 },
+      high:   { cacheSecs: 40, maxBytes: '320MiB', backBytes: '160MiB', readaheadSecs: 24 },
     };
     const buf     = bufMap[preset] ?? bufMap.medium;
     const liveUA  = merged.liveUserAgent  || DEFAULT_LIVE_USER_AGENT;
     // Use auto (not auto-safe) — gpu-next + auto-safe are incompatible with DWM embedding.
     const hwdec   = merged.hardwareDecode !== false ? 'auto' : 'no';
     const adDelay = isFinite(merged.audioOffsetMs) ? merged.audioOffsetMs / 1000 : 0;
+    const timeshift = merged.liveTimeshiftEnabled !== false;
+    this._timeshiftEnabled = timeshift;
 
-    console.log('[MPVManager] loadLiveStream', { url, preset, liveUA, hwdec });
+    console.log('[MPVManager] loadLiveStream', { url, preset, liveUA, hwdec, timeshift });
 
     try {
       await this.mpv.setProperty('user-agent',             liveUA);
       await this.mpv.setProperty('cache',                  'yes');
       await this.mpv.setProperty('cache-secs',             buf.cacheSecs);
-      await this.mpv.setProperty('cache-pause',            'no');
+      // Pause-live parity: keep demuxer back-buffer scrubbable while paused
+      await this.mpv.setProperty('cache-pause',            timeshift ? 'yes' : 'no');
       await this.mpv.setProperty('demuxer-max-bytes',      buf.maxBytes);
       await this.mpv.setProperty('demuxer-max-back-bytes', buf.backBytes);
       await this.mpv.setProperty('demuxer-readahead-secs', buf.readaheadSecs);
@@ -304,20 +325,28 @@ class MPVManager {
       // before the swapchain is ready, producing audio-with-black-video.
       // Both are already fixed at spawn time (extraArgs) and locked once in initialize().
       await this.mpv.setProperty('network-timeout',        30);
-      await this.mpv.setProperty('hr-seek',                'no');
+      await this.mpv.setProperty('hr-seek',                timeshift ? 'yes' : 'no');
       await this.mpv.setProperty('audio-delay',            adDelay);
+      await this.mpv.setProperty('sid',                    'no');
+      await this.applySubtitleSettings(merged);
       // NOTE: video-sync and framedrop intentionally omitted — these flags black
       // out the video pipeline when MPV is embedded in a child Windows HWND.
     } catch (err) {
       console.warn('[MPVManager] Live profile partial failure:', err.message);
     }
 
+    // Fast zap: a newer load superseded this one while properties were applying.
+    if (loadGen !== this._loadGeneration || this.currentStreamUrl !== url) {
+      console.log('[MPVManager] Skipping stale live load', { loadGen, current: this._loadGeneration });
+      return;
+    }
+
     try {
       this.mpv.load(url, 'replace');
-      this._emit('mpv:loading', { url, type: 'live' });
+      this._emit('mpv:loading', { url, type: 'live', loadGeneration: loadGen });
     } catch (err) {
       console.error('[MPVManager] Failed to load live stream:', err);
-      this._emit('mpv:error', { message: err.message, type: 'live' });
+      this._reportPlaybackError(err.message, 'live');
       this._handleLiveStreamEnd();
     }
   }
@@ -354,6 +383,8 @@ class MPVManager {
       await this.mpv.setProperty('hr-seek',                'yes');
       await this.mpv.setProperty('hr-seek-framedrop',      'yes');
       await this.mpv.setProperty('audio-delay',            adDelay);
+      await this.mpv.setProperty('sid',                    'no');
+      await this.applySubtitleSettings(merged);
       // NOTE: video-sync:display-resample and framedrop:vo intentionally omitted —
       // these flags black out the video pipeline when MPV is embedded in a child
       // Windows HWND.
@@ -373,7 +404,7 @@ class MPVManager {
       }
     } catch (err) {
       console.error('[MPVManager] Failed to load VOD stream:', err);
-      this._emit('mpv:error', { message: err.message, type: 'vod' });
+      this._reportPlaybackError(err.message, 'vod');
     }
   }
 
@@ -418,14 +449,15 @@ class MPVManager {
 
   // --- Subtitle Styling ------------------------------------------------------
   async applySubtitleSettings(s) {
+    const fontSize = clampNumber(s.subtitleFontSize, 24, 12, 72);
+    const outline = clampNumber(s.subtitleOutlineWidth, 2, 0, 8);
+    const backgroundOpacity = clampNumber(s.subtitleBackgroundOpacity, 0.5, 0, 1);
     try {
-      this.mpv.setMultipleProperties({
-        'sub-font-size':     s.subtitleFontSize      ?? 24,
-        'sub-color':         hexToMpvColor(s.subtitleFontColor ?? '#FFFFFF'),
-        'sub-border-size':   s.subtitleOutlineWidth  ?? 2,
-        'sub-back-color':    `0.0/0.0/0.0/${s.subtitleBackgroundOpacity ?? 0.6}`,
-        'sub-shadow-offset': 2,
-      });
+      await this.mpv.setProperty('sub-font-size', fontSize);
+      await this.mpv.setProperty('sub-color', hexToMpvColor(s.subtitleFontColor ?? '#FFFFFF'));
+      await this.mpv.setProperty('sub-border-size', outline);
+      await this.mpv.setProperty('sub-back-color', `0.0/0.0/0.0/${backgroundOpacity}`);
+      await this.mpv.setProperty('sub-shadow-offset', outline > 0 ? 2 : 0);
     } catch (err) {
       console.warn('[MPVManager] applySubtitleSettings failed:', err.message);
     }
@@ -494,12 +526,61 @@ class MPVManager {
   }
 
   // --- Live Reconnect --------------------------------------------------------
+  /**
+   * Soft-fallback: on HEVC / hwdec decode failures, force software decode once
+   * per stream URL, then reload. Emits mpv:hwdec-fallback for telemetry/UI.
+   */
+  async _tryHwdecSoftFallback(reason) {
+    const url = this.currentStreamUrl;
+    if (!url || !this.mpv) return false;
+    const msg = String(reason || '').toLowerCase();
+    const looksDecode =
+      /hevc|h\.?265|h265|hwdec|d3d11|dxva|nvdec|decode|avcodec|vd-lavc/.test(msg);
+    if (!looksDecode) return false;
+    if (this._softFallbackTried.has(url)) return false;
+    this._softFallbackTried.add(url);
+    console.warn('[MPVManager] HEVC/hwdec soft-fallback → hwdec=no', reason);
+    try {
+      await this.mpv.setProperty('hwdec', 'no');
+    } catch (err) {
+      console.warn('[MPVManager] Failed to set hwdec=no:', err.message);
+    }
+    this._emit('mpv:hwdec-fallback', {
+      reason: String(reason || '').slice(0, 200),
+      codecHint: /hevc|h\.?265|h265/.test(msg) ? 'hevc' : 'unknown',
+      urlHost: (() => {
+        try { return new URL(url).host; } catch { return ''; }
+      })(),
+    });
+    setTimeout(() => {
+      void this._reloadCurrentStream();
+    }, 400);
+    return true;
+  }
+
+  _reportPlaybackError(message, type, fatal = false) {
+    const msg = String(message || 'Playback error');
+    void this._tryHwdecSoftFallback(msg).then((retried) => {
+      if (retried) {
+        this._emit('mpv:error', {
+          message: `Decode fallback (software): ${msg}`,
+          type,
+          fatal: false,
+          softFallback: true,
+        });
+        return;
+      }
+      this._emit('mpv:error', { message: msg, type, fatal });
+    });
+  }
+
   _handleLiveStreamEnd() {
     if (this._reconnAttempts >= this._maxReconnAttempts) {
-      this._emit('mpv:error', {
-        message: `Reconnect failed after ${this._maxReconnAttempts} attempts`,
-        type: 'live', fatal: true,
-      });
+      this._reportPlaybackError(
+        `Reconnect failed after ${this._maxReconnAttempts} attempts`,
+        'live',
+        true
+      );
       this._reconnAttempts = 0;
       return;
     }
@@ -511,6 +592,8 @@ class MPVManager {
     this._emit('mpv:reconnecting', {
       attempt:     this._reconnAttempts,
       maxAttempts: this._maxReconnAttempts,
+      delayMs:     delay,
+      // Back-compat for any listener still reading `delay`
       delay,
     });
     console.log(`[MPVManager] Reconnecting in ${delay}ms (attempt ${this._reconnAttempts}/${this._maxReconnAttempts})`);

@@ -7,6 +7,7 @@ import {
   Film,
   Loader2,
   ArrowLeft,
+  RefreshCw,
 } from 'lucide-react';
 import {
   XtreamSeries,
@@ -26,6 +27,11 @@ interface SeriesPageProps {
   categories: XtreamCategory[];
   favorites: string[];
   settings: AppSettings;
+  activeCategoryId?: string | null;
+  isCategoryLoading?: boolean;
+  catalogStale?: boolean;
+  onCategoryChange?: (categoryId: string) => void;
+  onRefreshCategory?: (categoryId: string) => void;
   onPlayEpisode: (episode: XtreamEpisode, seriesInfo: XtreamSeriesInfo) => void;
   onToggleFavorite: (id: string) => void;
   onLoadSeriesInfo: (seriesId: number) => Promise<XtreamSeriesInfo | null>;
@@ -88,6 +94,12 @@ const SeriesCard: React.FC<{
   );
 };
 
+const posterGridSizes = {
+  standard: { columnWidth: 180, rowHeight: 320 },
+  large: { columnWidth: 220, rowHeight: 380 },
+  'extra-large': { columnWidth: 260, rowHeight: 440 },
+} as const;
+
 const SeriesDetail: React.FC<{
   seriesInfo: XtreamSeriesInfo;
   onBack: () => void;
@@ -110,18 +122,24 @@ const SeriesDetail: React.FC<{
   const coverUrl = useLogoUrl(seriesInfo.info?.cover || '');
 
   return (
-    <div className="flex-1 overflow-y-auto">
+    <div className="flex-1 overflow-y-auto relative">
+      {coverUrl && (
+        <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden max-h-[420px]">
+          <img src={coverUrl} alt="" className="w-full h-full object-cover opacity-25 blur-sm scale-110" />
+          <div className="absolute inset-0 bg-gradient-to-b from-black/50 via-black/80 to-black" />
+        </div>
+      )}
       {/* Back button */}
       <button
         onClick={onBack}
-        className="flex items-center gap-2 px-4 py-3 text-white/50 hover:text-white transition-colors"
+        className="relative z-10 flex items-center gap-2 px-4 py-3 text-white/50 hover:text-white transition-colors"
       >
         <ArrowLeft size={16} />
         <span className="text-sm">Back to Series</span>
       </button>
 
       {/* Hero */}
-      <div className="flex gap-6 px-6 pb-6">
+      <div className="relative z-10 flex gap-6 px-6 pb-6">
         {/* Cover */}
         <div className="w-48 shrink-0">
           <div className="aspect-[2/3] rounded-xl overflow-hidden bg-white/[0.03]">
@@ -154,7 +172,7 @@ const SeriesDetail: React.FC<{
       </div>
 
       {/* Season tabs */}
-      <div className="px-6 border-b border-white/[0.06]">
+      <div className="relative z-10 px-6 border-b border-white/[0.06]">
         <div className="flex gap-1 overflow-x-auto">
           {seasons.map(s => (
             <button
@@ -173,7 +191,7 @@ const SeriesDetail: React.FC<{
       </div>
 
       {/* Episodes */}
-      <div className="p-6 space-y-2">
+      <div className="relative z-10 p-6 space-y-2">
         {episodes.map((ep) => (
           <button
             key={ep.id}
@@ -235,26 +253,53 @@ export const SeriesPage: React.FC<SeriesPageProps> = ({
   categories,
   favorites,
   settings,
+  activeCategoryId = null,
+  isCategoryLoading = false,
+  catalogStale = false,
+  onCategoryChange,
+  onRefreshCategory,
   onPlayEpisode,
   onToggleFavorite,
   onLoadSeriesInfo,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(activeCategoryId);
   const [showCategories, setShowCategories] = useState(false);
   const [selectedSeriesInfo, setSelectedSeriesInfo] = useState<XtreamSeriesInfo | null>(null);
   const [loadingSeriesId, setLoadingSeriesId] = useState<number | null>(null);
 
+  useEffect(() => {
+    if (activeCategoryId && activeCategoryId !== selectedCategoryId) {
+      setSelectedCategoryId(activeCategoryId);
+    }
+  }, [activeCategoryId, selectedCategoryId]);
+
+  useEffect(() => {
+    if (!selectedCategoryId && categories[0]?.category_id) {
+      const first = String(categories[0].category_id);
+      setSelectedCategoryId(first);
+      onCategoryChange?.(first);
+    }
+  }, [categories, selectedCategoryId, onCategoryChange]);
+
+  const selectCategory = useCallback((categoryId: string) => {
+    setSelectedCategoryId(categoryId);
+    setShowCategories(false);
+    onCategoryChange?.(categoryId);
+  }, [onCategoryChange]);
+
   const { filtered: filteredSeries, isFiltering } = useWorkerFilter(
     series as any[],
     searchQuery,
-    selectedCategoryId
+    null
   ) as { filtered: XtreamSeries[]; isFiltering: boolean };
 
   const selectedCategory = useMemo(
     () => categories.find(c => c.category_id === selectedCategoryId),
     [categories, selectedCategoryId]
   );
+
+  const gridSize = posterGridSizes[settings.mediaPosterSize ?? 'large'];
 
   const handleSeriesClick = useCallback(async (s: XtreamSeries) => {
     setLoadingSeriesId(s.series_id);
@@ -297,6 +342,19 @@ export const SeriesPage: React.FC<SeriesPageProps> = ({
         <span className="text-white/30 text-xs">
           {filteredSeries.length} total
         </span>
+        {catalogStale && selectedCategoryId && (
+          <button
+            onClick={() => onRefreshCategory?.(selectedCategoryId)}
+            disabled={isCategoryLoading}
+            className="flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-medium
+              border border-amber-500/30 bg-amber-500/10 text-amber-300
+              hover:bg-amber-500/20 disabled:opacity-50 transition-colors"
+            title="Category cache is stale — refresh from server"
+          >
+            <RefreshCw size={10} className={isCategoryLoading ? 'animate-spin' : ''} />
+            Stale · Refresh
+          </button>
+        )}
 
         <div className="flex-1" />
 
@@ -320,28 +378,20 @@ export const SeriesPage: React.FC<SeriesPageProps> = ({
               rounded-xl text-sm"
           >
             <span className={selectedCategory ? 'text-white' : 'text-white/40'}>
-              {selectedCategory?.category_name || 'All'}
+              {selectedCategory?.category_name || 'Select category'}
+              {isCategoryLoading ? '…' : ''}
             </span>
             <ChevronDown size={14} className="text-white/30" />
           </button>
           {showCategories && (
             <div className="absolute z-50 top-full mt-1 right-0 w-56 max-h-60 overflow-y-auto
               bg-[#12121e] border border-white/10 rounded-xl shadow-2xl">
-              <button
-                onClick={() => { setSelectedCategoryId(null); setShowCategories(false); }}
-                className="w-full text-left px-3 py-2 text-sm text-white/60 hover:bg-white/[0.04]"
-              >
-                All Categories
-              </button>
               {categories.map(cat => (
                 <button
                   key={cat.category_id}
-                  onClick={() => {
-                    setSelectedCategoryId(cat.category_id);
-                    setShowCategories(false);
-                  }}
+                  onClick={() => selectCategory(String(cat.category_id))}
                   className={`w-full text-left px-3 py-2 text-sm hover:bg-white/[0.04] ${
-                    selectedCategoryId === cat.category_id ? 'text-cyan-400' : 'text-white/60'
+                    String(selectedCategoryId) === String(cat.category_id) ? 'text-cyan-400' : 'text-white/60'
                   }`}
                 >
                   {cat.category_name}
@@ -372,9 +422,9 @@ export const SeriesPage: React.FC<SeriesPageProps> = ({
             <VirtualContentGrid
               items={filteredSeries}
               renderCard={renderSeriesCard}
-              columnWidth={180}
-              rowHeight={320}
-              gap={12}
+              columnWidth={gridSize.columnWidth}
+              rowHeight={gridSize.rowHeight}
+              gap={14}
             />
           </div>
         )}

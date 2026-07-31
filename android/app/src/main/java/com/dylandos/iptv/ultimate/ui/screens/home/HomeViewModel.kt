@@ -12,12 +12,16 @@ import com.dylandos.iptv.ultimate.ui.navigation.Screen
 import com.dylandos.iptv.ultimate.ui.navigation.buildSeriesPlayerRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -25,18 +29,26 @@ data class HomeStats(
     val liveChannels: Int = 0,
     val movies: Int = 0,
     val series: Int = 0,
+    val liveLoading: Boolean = true,
+    val moviesLoading: Boolean = true,
+    val seriesLoading: Boolean = true,
     val isLoading: Boolean = true,
     val isLoaded: Boolean = false,
     val error: String? = null
 )
 
-/** Netflix-style home content for hero banner + content rails. */
+enum class HomeSectionStatus { IDLE, LOADING, LOADED, ERROR }
+
+/** Lightweight home content for Firestick dashboard + compact rails. */
 data class HomeContent(
     val featured: List<XtreamMovie> = emptyList(),
     val liveNow: List<XtreamChannel> = emptyList(),
     val topMovies: List<XtreamMovie> = emptyList(),
     val topSeries: List<XtreamSeries> = emptyList(),
     val recentMovies: List<XtreamMovie> = emptyList(),
+    val liveStatus: HomeSectionStatus = HomeSectionStatus.IDLE,
+    val moviesStatus: HomeSectionStatus = HomeSectionStatus.IDLE,
+    val seriesStatus: HomeSectionStatus = HomeSectionStatus.IDLE,
     val isLoaded: Boolean = false
 )
 
@@ -52,65 +64,138 @@ class HomeViewModel @Inject constructor(
 
     private val _content = MutableStateFlow(HomeContent())
     val content: StateFlow<HomeContent> = _content.asStateFlow()
+    private var loadJob: Job? = null
 
-    /**
-     * Single network pass: fetches live + VOD + series lists once, then
-     * fills the stats bar and all content rails. Avoids the previous 6x duplicate fetches.
-     */
-    fun loadHomeData() {
-        if (_stats.value.isLoaded && _content.value.isLoaded) return
-        viewModelScope.launch {
+    fun loadHomeData(force: Boolean = false) {
+        if (loadJob?.isActive == true) return
+        if (!force && _stats.value.isLoaded && _content.value.isLoaded) return
+        loadJob = viewModelScope.launch {
             if (!xtreamRepository.isConnected) {
                 _stats.value = HomeStats(
+                    liveLoading = false,
+                    moviesLoading = false,
+                    seriesLoading = false,
                     isLoading = false,
                     isLoaded = false,
                     error = "Not connected. Login from Settings to load Home content."
                 )
                 return@launch
             }
-            _stats.value = HomeStats(isLoading = true)
-            try {
-                val liveD = async { runCatching { xtreamRepository.getLiveStreams().getOrDefault(emptyList()) }.getOrDefault(emptyList()) }
-                val vodD = async { runCatching { xtreamRepository.getVodStreams().getOrDefault(emptyList()) }.getOrDefault(emptyList()) }
-                val seriesD = async { runCatching { xtreamRepository.getSeries().getOrDefault(emptyList()) }.getOrDefault(emptyList()) }
-                val allLive = contentFilterRepository.filterChannels(liveD.await())
-                val allMovies = contentFilterRepository.filterMovies(vodD.await())
-                val allSeries = contentFilterRepository.filterSeries(seriesD.await())
 
-                _stats.value = HomeStats(
-                    liveChannels = allLive.size,
-                    movies = allMovies.size,
-                    series = allSeries.size,
-                    isLoading = false,
-                    isLoaded = true
+            _stats.update {
+                it.copy(
+                    liveLoading = force || _content.value.liveStatus != HomeSectionStatus.LOADED,
+                    moviesLoading = force || _content.value.moviesStatus != HomeSectionStatus.LOADED,
+                    seriesLoading = force || _content.value.seriesStatus != HomeSectionStatus.LOADED,
+                    isLoading = true,
+                    error = null
                 )
-                // Heavy sort/filter on Default dispatcher so first frame is faster on large M3U lists
-                val built = withContext(Dispatchers.Default) {
-                    val topMovies = allMovies.sortedByDescending { it.rating5Based }.take(30)
-                    val topSeries = allSeries.sortedByDescending { it.rating5Based }.take(30)
-                    val liveNow = allLive.sortedBy { it.num }.take(30)
-                    val featured = topMovies.asSequence().filter { !it.streamIcon.isNullOrBlank() }.take(6).toList()
-                    val recentMovies = allMovies.asSequence()
-                        .filter { !it.added.isNullOrBlank() }
-                        .sortedByDescending { it.added }
-                        .take(30)
-                        .toList()
-                    HomeContent(
-                        featured = featured,
-                        liveNow = liveNow,
-                        topMovies = topMovies,
-                        topSeries = topSeries,
-                        recentMovies = recentMovies,
-                        isLoaded = true
-                    )
-                }
-                _content.value = built
-                Timber.d("Home data loaded: Live=%d Movies=%d Series=%d", allLive.size, allMovies.size, allSeries.size)
-            } catch (e: Exception) {
-                Timber.e(e, "HomeViewModel: failed to load home data")
-                _stats.value = HomeStats(isLoading = false, isLoaded = false, error = "Could not load content: ${e.message}")
+            }
+
+            supervisorScope {
+                if (force || _content.value.liveStatus != HomeSectionStatus.LOADED) launch { loadLiveSection() }
+                if (force || _content.value.moviesStatus != HomeSectionStatus.LOADED) launch { loadMoviesSection() }
+                if (force || _content.value.seriesStatus != HomeSectionStatus.LOADED) launch { loadSeriesSection() }
+            }
+
+            val allLoaded = listOf(
+                _content.value.liveStatus,
+                _content.value.moviesStatus,
+                _content.value.seriesStatus
+            ).all { it == HomeSectionStatus.LOADED }
+            _content.update { it.copy(isLoaded = allLoaded) }
+            _stats.update {
+                it.copy(
+                    isLoading = false,
+                    isLoaded = allLoaded,
+                    error = if (allLoaded) null else "Some Home sections could not load. Reopen Home to retry only the missing sections."
+                )
             }
         }
+    }
+
+    private suspend fun loadLiveSection() {
+        _content.update { it.copy(liveStatus = HomeSectionStatus.LOADING) }
+        fetchWithRetry("Live TV", 30_000L) { xtreamRepository.getLiveStreams().getOrThrow() }
+            .onSuccess { raw ->
+                val filtered = withContext(Dispatchers.Default) { contentFilterRepository.filterChannels(raw) }
+                val rail = withContext(Dispatchers.Default) { filtered.sortedBy { it.num }.take(HOME_RAIL_LIMIT) }
+                _content.update { it.copy(liveNow = rail, liveStatus = HomeSectionStatus.LOADED) }
+                _stats.update { it.copy(liveChannels = filtered.size, liveLoading = false) }
+                Timber.d("Home Live TV loaded: %d", filtered.size)
+            }
+            .onFailure { error ->
+                Timber.e(error, "Home Live TV failed")
+                _content.update { it.copy(liveStatus = HomeSectionStatus.ERROR) }
+                _stats.update { it.copy(liveLoading = false) }
+            }
+    }
+
+    private suspend fun loadMoviesSection() {
+        _content.update { it.copy(moviesStatus = HomeSectionStatus.LOADING) }
+        fetchWithRetry("Movies", 60_000L) { xtreamRepository.getVodStreams().getOrThrow() }
+            .onSuccess { raw ->
+                val filtered = withContext(Dispatchers.Default) { contentFilterRepository.filterMovies(raw) }
+                val rails = withContext(Dispatchers.Default) {
+                    val top = filtered.sortedByDescending { it.rating5Based }.take(HOME_RAIL_LIMIT)
+                    val recent = filtered.asSequence()
+                        .filter { !it.added.isNullOrBlank() }
+                        .sortedByDescending { it.added }
+                        .take(HOME_RAIL_LIMIT)
+                        .toList()
+                    Pair(top, recent)
+                }
+                _content.update {
+                    it.copy(
+                        topMovies = rails.first,
+                        recentMovies = rails.second,
+                        featured = emptyList(),
+                        moviesStatus = HomeSectionStatus.LOADED
+                    )
+                }
+                _stats.update { it.copy(movies = filtered.size, moviesLoading = false) }
+                Timber.d("Home Movies loaded: %d", filtered.size)
+            }
+            .onFailure { error ->
+                Timber.e(error, "Home Movies failed")
+                _content.update { it.copy(moviesStatus = HomeSectionStatus.ERROR) }
+                _stats.update { it.copy(moviesLoading = false) }
+            }
+    }
+
+    private suspend fun loadSeriesSection() {
+        _content.update { it.copy(seriesStatus = HomeSectionStatus.LOADING) }
+        fetchWithRetry("Series", 60_000L) { xtreamRepository.getSeries().getOrThrow() }
+            .onSuccess { raw ->
+                val filtered = withContext(Dispatchers.Default) { contentFilterRepository.filterSeries(raw) }
+                val rail = withContext(Dispatchers.Default) {
+                    filtered.sortedByDescending { it.rating5Based }.take(HOME_RAIL_LIMIT)
+                }
+                _content.update { it.copy(topSeries = rail, seriesStatus = HomeSectionStatus.LOADED) }
+                _stats.update { it.copy(series = filtered.size, seriesLoading = false) }
+                Timber.d("Home Series loaded: %d", filtered.size)
+            }
+            .onFailure { error ->
+                Timber.e(error, "Home Series failed")
+                _content.update { it.copy(seriesStatus = HomeSectionStatus.ERROR) }
+                _stats.update { it.copy(seriesLoading = false) }
+            }
+    }
+
+    private suspend fun <T> fetchWithRetry(
+        label: String,
+        timeoutMs: Long,
+        block: suspend () -> T
+    ): Result<T> {
+        var lastError: Throwable = IllegalStateException("$label did not load")
+        repeat(3) { attempt ->
+            if (attempt > 0) delay(750L * attempt)
+            val result = runCatching { withTimeout(timeoutMs) { block() } }
+            if (result.isSuccess) return result
+            lastError = result.exceptionOrNull() ?: lastError
+            Timber.w(lastError, "Home %s attempt %d failed", label, attempt + 1)
+        }
+        return Result.failure(lastError)
     }
 
     /**
@@ -134,5 +219,9 @@ class HomeViewModel @Inject constructor(
             if (route != null) onRoute(route)
             else onFailure?.invoke()
         }
+    }
+
+    private companion object {
+        const val HOME_RAIL_LIMIT = 14
     }
 }

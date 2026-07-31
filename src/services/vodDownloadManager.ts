@@ -118,8 +118,12 @@ class VodDownloadManager {
       id: item.id,
       url: item.url,
       title: item.title,
-    }).then((result: { filePath?: string; error?: string } | null) => {
-      if (result?.error) {
+    }).then((result: { filePath?: string; error?: string; cancelled?: boolean } | null) => {
+      const current = this.downloads.get(item.id);
+      if (current?.status === 'cancelled') return;
+      if (result?.cancelled || result?.error === 'cancelled') {
+        this.update(item.id, { status: 'cancelled' });
+      } else if (result?.error) {
         this.update(item.id, { status: 'failed', error: result.error });
       } else if (result?.filePath) {
         this.update(item.id, {
@@ -130,6 +134,8 @@ class VodDownloadManager {
         });
       }
     }).catch((err: Error) => {
+      const current = this.downloads.get(item.id);
+      if (current?.status === 'cancelled') return;
       this.update(item.id, { status: 'failed', error: err.message });
     });
     this.update(item.id, { status: 'downloading' });
@@ -141,7 +147,12 @@ class VodDownloadManager {
       progress: number;
       downloadedBytes?: number;
       sizeBytes?: number;
+      cancelled?: boolean;
     }) => {
+      if (data.cancelled) {
+        this.update(data.id, { status: 'cancelled', progress: 0 });
+        return;
+      }
       this.update(data.id, {
         progress: data.progress,
         downloadedBytes: data.downloadedBytes,

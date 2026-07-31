@@ -1,17 +1,35 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useEffect, useState } from 'react';
 import { Heart, Tv, Film, Play, Trash2 } from 'lucide-react';
 import { XtreamChannel, XtreamMovie, XtreamSeries } from '../types/xtream';
 import { useLogoUrl } from '../services/logoCache';
+import { resolveCachedByIds } from '../services/catalogCache';
 
 interface FavoritesPageProps {
   favorites: string[];
   channels: XtreamChannel[];
   movies: XtreamMovie[];
   series: XtreamSeries[];
+  profileId?: string | null;
   onPlayChannel: (channel: XtreamChannel) => void;
   onPlayMovie: (movie: XtreamMovie) => void;
   onSelectSeries: (series: XtreamSeries) => void;
   onRemoveFavorite: (id: string) => void;
+}
+
+function mergeUniqueById<T>(
+  a: T[],
+  b: T[],
+  getId: (item: T) => string
+): T[] {
+  const seen = new Set(a.map(getId));
+  const out = [...a];
+  for (const item of b) {
+    const id = getId(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(item);
+  }
+  return out;
 }
 
 export const FavoritesPage: React.FC<FavoritesPageProps> = ({
@@ -19,25 +37,47 @@ export const FavoritesPage: React.FC<FavoritesPageProps> = ({
   channels,
   movies,
   series,
+  profileId,
   onPlayChannel,
   onPlayMovie,
   onSelectSeries,
   onRemoveFavorite,
 }) => {
-  const favoriteChannels = useMemo(
-    () => channels.filter(c => favorites.includes(String(c.stream_id))),
-    [channels, favorites]
-  );
+  const [cachedChannels, setCachedChannels] = useState<XtreamChannel[]>([]);
+  const [cachedMovies, setCachedMovies] = useState<XtreamMovie[]>([]);
+  const [cachedSeries, setCachedSeries] = useState<XtreamSeries[]>([]);
 
-  const favoriteMovies = useMemo(
-    () => movies.filter(m => favorites.includes(String(m.stream_id))),
-    [movies, favorites]
-  );
+  useEffect(() => {
+    if (!profileId || favorites.length === 0) {
+      setCachedChannels([]);
+      setCachedMovies([]);
+      setCachedSeries([]);
+      return;
+    }
+    let cancelled = false;
+    void resolveCachedByIds(profileId, favorites).then(resolved => {
+      if (cancelled) return;
+      setCachedChannels(resolved.channels);
+      setCachedMovies(resolved.movies);
+      setCachedSeries(resolved.series);
+    });
+    return () => { cancelled = true; };
+  }, [profileId, favorites]);
 
-  const favoriteSeries = useMemo(
-    () => series.filter(s => favorites.includes(String(s.series_id))),
-    [series, favorites]
-  );
+  const favoriteChannels = useMemo(() => {
+    const pool = mergeUniqueById(channels, cachedChannels, c => String(c.stream_id));
+    return pool.filter(c => favorites.includes(String(c.stream_id)));
+  }, [channels, cachedChannels, favorites]);
+
+  const favoriteMovies = useMemo(() => {
+    const pool = mergeUniqueById(movies, cachedMovies, m => String(m.stream_id));
+    return pool.filter(m => favorites.includes(String(m.stream_id)));
+  }, [movies, cachedMovies, favorites]);
+
+  const favoriteSeries = useMemo(() => {
+    const pool = mergeUniqueById(series, cachedSeries, s => String(s.series_id));
+    return pool.filter(s => favorites.includes(String(s.series_id)));
+  }, [series, cachedSeries, favorites]);
 
   const totalFavs = favoriteChannels.length + favoriteMovies.length + favoriteSeries.length;
 

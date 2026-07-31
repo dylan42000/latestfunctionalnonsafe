@@ -1,10 +1,9 @@
 // ─── VideoPlayerEngine — Dual-engine smart router ────────────────────────────
-// Routes streams to MPV (primary) or hls.js VideoPlayer (fallback).
-// MPV is used when available and not explicitly overridden by the user.
-// Falls back automatically to hls.js if MPV is unavailable.
+// Windows has MPV + HLS.js only. Policy:
+//   • Live TV AND VOD / DVR → MPV primary, HLS.js fallback
 // ──────────────────────────────────────────────────────────────────────────────
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MpvPlayer, EpgProgram } from './MpvPlayer';
 import { VideoPlayer } from './VideoPlayer';
 import { useSettings } from '../hooks/useSettings';
@@ -29,7 +28,9 @@ export interface VideoPlayerEngineProps {
   startPosition?: number;
   epgCurrentProgram?: EpgProgram | null;
   epgNextProgram?: { title: string; startTime: number } | null;
+  epgUpcomingPrograms?: { title: string; startTime: number }[];
   channelLogo?: string;
+  fallbackStreamUrls?: string[];
   // These come through for the hls.js fallback
   onPositionUpdate?: (position: number, duration: number) => void;
   onError?: (error: string) => void;
@@ -42,12 +43,42 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
   const [forceHlsFallback, setForceHlsFallback] = useState(false);
   const [reconnectStatus, setReconnectStatus] = useState<{ attempt: number; max: number } | null>(null);
   const [retryKey, setRetryKey] = useState(0);
+  const [showZapOverlay, setShowZapOverlay] = useState(false);
+  const [playbackUrl, setPlaybackUrl] = useState<string | null>(props.streamUrl);
   const resilienceRef = useRef<StreamResilienceEngine | null>(null);
-  const showEngineBadge = window.location.hostname === 'localhost';
+  const zapOverlayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showEngineBadge = true;
+  // MPV main-process owns live reconnect. UI resilience only for HLS.js fallback.
+  const mpvOwnsReconnect = Boolean(window.electronAPI);
 
-  // ─── Stream Resilience Engine — auto-reconnect with exponential backoff ──
+  const playbackUrls = useMemo(() => {
+    const urls = [props.streamUrl, ...(props.fallbackStreamUrls ?? [])]
+      .filter((url): url is string => Boolean(url?.trim()));
+    return Array.from(new Set(urls));
+  }, [props.streamUrl, props.fallbackStreamUrls]);
+
   useEffect(() => {
-    if (!props.streamUrl || props.streamType !== 'live') {
+    setPlaybackUrl(props.streamUrl);
+  }, [props.streamUrl]);
+
+  const tryNextVodFallback = useCallback(() => {
+    if (props.streamType !== 'vod' || playbackUrls.length <= 1) {
+      return false;
+    }
+    const currentIndex = Math.max(0, playbackUrls.indexOf(playbackUrl ?? ''));
+    const nextUrl = playbackUrls[currentIndex + 1];
+    if (!nextUrl) {
+      return false;
+    }
+    setPlaybackUrl(nextUrl);
+    setForceHlsFallback(false);
+    setRetryKey(k => k + 1);
+    return true;
+  }, [playbackUrl, playbackUrls, props.streamType]);
+
+  // ─── Stream Resilience — HLS.js fallback ONLY (MPV owns live reconnect) ──
+  useEffect(() => {
+    if (!playbackUrl || props.streamType !== 'live' || mpvOwnsReconnect) {
       resilienceRef.current?.dispose();
       resilienceRef.current = null;
       return;
@@ -63,7 +94,6 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
         setForceHlsFallback(true);
       },
       onRestart: async () => {
-        // Trigger MPV to reload the stream by bouncing retryKey
         setRetryKey(k => k + 1);
       },
     });
@@ -73,7 +103,31 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
 
     return () => { engine.dispose(); resilienceRef.current = null; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.streamUrl, props.streamType]);
+  }, [playbackUrl, props.streamType, mpvOwnsReconnect]);
+
+  // Surface MPV reconnect status in the UI banner (single owner = main process)
+  useEffect(() => {
+    const electronAPI = window.electronAPI;
+    if (!electronAPI || !mpvOwnsReconnect) return;
+
+    const onReconnecting = ({ attempt, maxAttempts }: { attempt?: number; maxAttempts?: number }) => {
+      setReconnectStatus({
+        attempt: attempt ?? 1,
+        max: maxAttempts ?? settings.liveReconnectMaxAttempts ?? 10,
+      });
+    };
+    const onStarted = () => setReconnectStatus(null);
+    const onStopped = () => setReconnectStatus(null);
+
+    electronAPI.on('mpv:reconnecting', onReconnecting);
+    electronAPI.on('mpv:playback-started', onStarted);
+    electronAPI.on('mpv:playback-stopped', onStopped);
+    return () => {
+      electronAPI.off('mpv:reconnecting', onReconnecting);
+      electronAPI.off('mpv:playback-started', onStarted);
+      electronAPI.off('mpv:playback-stopped', onStopped);
+    };
+  }, [mpvOwnsReconnect, settings.liveReconnectMaxAttempts]);
 
   // ─── Listen for MPV availability events ───────────────────────────────────
   useEffect(() => {
@@ -110,7 +164,18 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
     const handleMpvError = ({ fatal }: { fatal?: boolean }) => {
       consecutiveErrors.count++;
       if (fatal || consecutiveErrors.count >= 3) {
-        // Try resilience engine first before falling back to HLS
+        if (tryNextVodFallback()) {
+          consecutiveErrors.count = 0;
+          return;
+        }
+        // MPV owns live reconnect — only fall back to HLS after fatal exhaustion
+        if (props.streamType === 'live' && mpvOwnsReconnect) {
+          if (fatal) {
+            setForceHlsFallback(true);
+          }
+          consecutiveErrors.count = 0;
+          return;
+        }
         if (resilienceRef.current && !forceHlsFallback) {
           resilienceRef.current.handleError();
         } else {
@@ -131,11 +196,40 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
       electronAPI.off('mpv:error', handleMpvError);
       electronAPI.off('mpv:playback-started', handlePlaybackStarted);
     };
-  }, [props.streamType]);
+  }, [forceHlsFallback, props.streamType, tryNextVodFallback, mpvOwnsReconnect]);
 
   useEffect(() => {
     setForceHlsFallback(false);
-  }, [props.streamUrl]);
+  }, [playbackUrl]);
+
+  useEffect(() => {
+    if (props.streamType !== 'live' || !playbackUrl) {
+      if (zapOverlayTimerRef.current) {
+        clearTimeout(zapOverlayTimerRef.current);
+        zapOverlayTimerRef.current = null;
+      }
+      setShowZapOverlay(false);
+      return;
+    }
+
+    setShowZapOverlay(true);
+
+    if (zapOverlayTimerRef.current) {
+      clearTimeout(zapOverlayTimerRef.current);
+    }
+
+    zapOverlayTimerRef.current = setTimeout(() => {
+      setShowZapOverlay(false);
+      zapOverlayTimerRef.current = null;
+    }, 2500);
+
+    return () => {
+      if (zapOverlayTimerRef.current) {
+        clearTimeout(zapOverlayTimerRef.current);
+        zapOverlayTimerRef.current = null;
+      }
+    };
+  }, [props.streamType, playbackUrl, props.streamTitle]);
 
   const preferredEngine = settings.preferredEngine ?? 'mpv';
   const activeEngine = useMemo<PlayerEngine>(() => {
@@ -145,12 +239,18 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
     return 'hlsjs';
   }, [forceHlsFallback, mpvAvailable, preferredEngine]);
 
+  const engineBadgeLabel = useMemo(() => {
+    const kind = props.streamType === 'live' ? 'LIVE' : 'VOD';
+    if (activeEngine === 'mpv') return `MPV • ${kind}`;
+    return preferredEngine === 'mpv' ? `HLS.js fallback • ${kind}` : `HLS.js • ${kind}`;
+  }, [activeEngine, preferredEngine, props.streamType]);
+
   return (
     <div className={`relative w-full h-full${activeEngine === 'hlsjs' ? ' bg-black' : ''}`}>
-      {/* Dev mode engine badge */}
+      {/* Engine badge */}
       {showEngineBadge && (
-        <div className="absolute top-2 left-2 z-50 text-xs bg-black/80 text-cyan-400 px-2 py-1 rounded font-mono pointer-events-none">
-          Engine: {activeEngine.toUpperCase()}
+        <div className="absolute top-2 left-2 z-50 rounded-md border border-white/10 bg-black/75 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-cyan-200 shadow-lg pointer-events-none">
+          Player: {engineBadgeLabel}
         </div>
       )}
 
@@ -164,10 +264,42 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
         </div>
       )}
 
+      {showZapOverlay && props.streamType === 'live' && (
+        <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center px-4">
+          <div className="w-full max-w-4xl rounded-xl border border-white/15 bg-black/72 px-5 py-4 shadow-2xl backdrop-blur-xl">
+            <div className="mb-3 flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/45">Channel</p>
+                <p className="truncate text-2xl font-bold text-white">{props.streamTitle}</p>
+              </div>
+              <div className="rounded-md border border-cyan-300/25 bg-cyan-300/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.14em] text-cyan-200">
+                Live
+              </div>
+            </div>
+            <div className="grid gap-3 md:grid-cols-4">
+              <div className="rounded-lg border border-cyan-300/25 bg-cyan-300/10 p-3">
+                <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-cyan-200">Now</p>
+                <p className="mt-1 line-clamp-2 text-sm font-semibold text-white">
+                  {props.currentProgram?.title || props.epgCurrentProgram?.title || 'No guide data available'}
+                </p>
+              </div>
+              {(props.epgUpcomingPrograms?.length ? props.epgUpcomingPrograms : props.epgNextProgram ? [props.epgNextProgram] : []).slice(0, 3).map((program, index) => (
+                <div key={`${program.startTime}-${index}`} className="rounded-lg border border-white/10 bg-white/[0.06] p-3">
+                  <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-white/45">
+                    {index === 0 ? 'Next' : `Later ${index + 1}`}
+                  </p>
+                  <p className="mt-1 line-clamp-2 text-sm font-semibold text-white/85">{program.title}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       {activeEngine === 'mpv' ? (
         <MpvPlayer
           key={retryKey}
-          streamUrl={props.streamUrl}
+          streamUrl={playbackUrl}
           streamType={props.streamType}
           streamTitle={props.streamTitle}
           onBack={props.onBack}
@@ -183,7 +315,8 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
         />
       ) : (
         <VideoPlayer
-          streamUrl={props.streamUrl}
+          key={`${retryKey}-${playbackUrl ?? ''}`}
+          streamUrl={playbackUrl}
           streamTitle={props.streamTitle}
           activeChannel={props.activeChannel}
           currentProgram={props.currentProgram}
@@ -192,7 +325,9 @@ export const VideoPlayerEngine: React.FC<VideoPlayerEngineProps> = (props) => {
           onBack={props.onBack}
           onPositionUpdate={props.onPositionUpdate}
           onEnded={props.onEnded}
-          onError={props.onError}
+          onError={(message) => {
+            if (!tryNextVodFallback()) props.onError?.(message);
+          }}
         />
       )}
     </div>

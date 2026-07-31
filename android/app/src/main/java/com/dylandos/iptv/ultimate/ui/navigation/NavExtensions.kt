@@ -9,6 +9,14 @@ import timber.log.Timber
 private var lastBackPopUptimeMs: Long = 0L
 private const val MIN_BACK_POP_INTERVAL_MS = 450L
 
+@Volatile
+private var lastNavigateUptimeMs: Long = 0L
+
+@Volatile
+private var lastNavigateRoute: String = ""
+
+private const val MIN_NAVIGATE_INTERVAL_MS = 350L
+
 /** Avoids crashes / activity finish when the back stack is already at root. */
 fun NavController.popBackStackSafe(): Boolean {
     return try {
@@ -37,4 +45,27 @@ fun NavController.popBackStackSafeDebounced(): Boolean {
     val ok = popBackStackSafe()
     if (ok) lastBackPopUptimeMs = now
     return ok
+}
+
+/**
+ * Safe navigate wrapper for TV remotes that can emit duplicate enter presses.
+ * Returns false if navigation was skipped or failed.
+ */
+fun NavController.navigateSafe(route: String): Boolean {
+    return try {
+        val now = SystemClock.uptimeMillis()
+        val duplicateRoute = route == lastNavigateRoute
+        val tooSoon = (now - lastNavigateUptimeMs) < MIN_NAVIGATE_INTERVAL_MS
+        if (duplicateRoute && tooSoon) {
+            Timber.d("navigateSafe: ignored duplicate route=$route")
+            return false
+        }
+        navigate(route)
+        lastNavigateRoute = route
+        lastNavigateUptimeMs = now
+        true
+    } catch (e: Exception) {
+        Timber.w(e, "navigateSafe($route)")
+        false
+    }
 }

@@ -33,6 +33,7 @@ const validReceiveChannels = new Set([
   'mpv:reconnecting',
   'mpv:vod-ended',
   'mpv:stopped',
+  'mpv:hwdec-fallback',
   'mpv:screenshot-taken',
   // ── Media key events ────────────────────────────────────────────────────────
   'media-key:play-pause',
@@ -59,6 +60,8 @@ const validInvokeChannels = new Set([
   'power:allow-sleep',
   'shell:open-external',
   'shell:open-path',
+  'shell:openFile',
+  'shell:showItemInFolder',
   'update:check',
   'update:install-and-restart',
   // ── DVR controls ───────────────────────────────────────────────────────────
@@ -93,7 +96,24 @@ const validInvokeChannels = new Set([
   // ── MPV video canvas window control ───────────────────────────────────
   'mpv:show-video-window',
   'mpv:hide-video-window',
+  // ── Network abort ─────────────────────────────────────────────────────
+  'net:abort',
+  // ── PiP / VOD (Phase A: whitelist so invoke isn't blocked if UI uses them)
+  'pip:open',
+  'pip:close',
+  'vod:download',
+  'vod:cancel',
+  // ── Cloud backup dialogs ──────────────────────────────────────────────
+  'dialog:show-save',
+  'dialog:show-open',
+  'fs:write-file',
+  'fs:read-file',
 ]);
+
+// Allowlisted receive channels for PiP/VOD progress (optional UI)
+validReceiveChannels.add('pip:closed');
+validReceiveChannels.add('vod:progress');
+validReceiveChannels.add('mpv:hwdec-fallback');
 
 const listeners = new Map();
 
@@ -148,10 +168,28 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   net: {
-    fetchJson: (url, headers, timeoutMs) => ipcRenderer.invoke('net:fetch-json', { url, headers, timeoutMs }),
-    fetchText: (url, headers, timeoutMs) => ipcRenderer.invoke('net:fetch-text', { url, headers, timeoutMs }),
+    fetchJson: (url, headers, timeoutMs, requestId) =>
+      ipcRenderer.invoke('net:fetch-json', { url, headers, timeoutMs, requestId }),
+    fetchText: (url, headers, timeoutMs, requestId) =>
+      ipcRenderer.invoke('net:fetch-text', { url, headers, timeoutMs, requestId }),
+    abort: (requestId) => ipcRenderer.invoke('net:abort', { requestId }),
+  },
+
+  // DVR facade — matches src/types/electron.ts + dvrScheduler expectations
+  dvr: {
+    startRecording: (opts) => ipcRenderer.invoke('dvr:start', opts),
+    stopRecording: (recordingId) => ipcRenderer.invoke('dvr:stop', recordingId),
+    getRecordings: () => ipcRenderer.invoke('dvr:list-library'),
+    getStatus: () => ipcRenderer.invoke('dvr:status'),
+    setOutputDirectory: (dir) => ipcRenderer.invoke('dvr:set-output-dir', dir),
   },
 
   // Settings sync to main process
   settingsSync: (patch) => ipcRenderer.invoke('settings:sync', patch),
+
+  // Cloud backup / restore file dialogs
+  showSaveDialog: (options) => ipcRenderer.invoke('dialog:show-save', options),
+  showOpenDialog: (options) => ipcRenderer.invoke('dialog:show-open', options),
+  writeFile: (filePath, data) => ipcRenderer.invoke('fs:write-file', { path: filePath, data }),
+  readFile: (filePath) => ipcRenderer.invoke('fs:read-file', { path: filePath }),
 });

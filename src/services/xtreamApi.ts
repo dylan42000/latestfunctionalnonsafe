@@ -43,20 +43,107 @@ export class XtreamApi {
     return url.toString();
   }
 
+  private pickChannelName(channel: Partial<XtreamChannel> & Record<string, unknown>): string {
+    const candidates = [
+      channel.name,
+      channel.stream_display_name,
+      channel.display_name,
+      channel.tvg_name,
+      channel.channel_name,
+    ];
+
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+
+    if (channel.num !== undefined && channel.num !== null && String(channel.num).trim()) {
+      return `Channel ${String(channel.num).trim()}`;
+    }
+
+    if (channel.stream_id !== undefined && channel.stream_id !== null && String(channel.stream_id).trim()) {
+      return `Channel ${String(channel.stream_id).trim()}`;
+    }
+
+    return 'Untitled Channel';
+  }
+
+  private normalizeLiveChannel(raw: Partial<XtreamChannel> & Record<string, unknown>): XtreamChannel {
+    const streamId = Number(raw.stream_id);
+    const num = Number(raw.num);
+    const categoryIds = Array.isArray(raw.category_ids)
+      ? raw.category_ids
+          .map((value) => Number(value))
+          .filter((value) => Number.isFinite(value))
+      : [];
+
+    const epgIdCandidate = [
+      raw.epg_channel_id,
+      raw.tvg_id,
+      raw.xmltv_id,
+      raw.channel_id,
+    ].find((value) => value !== null && value !== undefined && String(value).trim().length > 0);
+
+    return {
+      ...raw,
+      num: Number.isFinite(num) ? num : 0,
+      name: this.pickChannelName(raw),
+      stream_type: typeof raw.stream_type === 'string' && raw.stream_type.trim() ? raw.stream_type : 'live',
+      stream_id: Number.isFinite(streamId) ? streamId : 0,
+      stream_icon: typeof raw.stream_icon === 'string' ? raw.stream_icon : '',
+      epg_channel_id: epgIdCandidate === null || epgIdCandidate === undefined
+        ? null
+        : String(epgIdCandidate),
+      added: typeof raw.added === 'string' ? raw.added : '',
+      category_id: raw.category_id === null || raw.category_id === undefined
+        ? ''
+        : String(raw.category_id),
+      category_ids: categoryIds,
+      custom_sid: typeof raw.custom_sid === 'string' ? raw.custom_sid : '',
+      tv_archive: Number(raw.tv_archive) === 1 ? 1 : 0,
+      direct_source: typeof raw.direct_source === 'string' ? raw.direct_source : '',
+      tv_archive_duration: Number.isFinite(Number(raw.tv_archive_duration))
+        ? Number(raw.tv_archive_duration)
+        : 0,
+      stream_display_name:
+        typeof raw.stream_display_name === 'string' ? raw.stream_display_name : undefined,
+      display_name: typeof raw.display_name === 'string' ? raw.display_name : undefined,
+      tvg_name: typeof raw.tvg_name === 'string' ? raw.tvg_name : undefined,
+      channel_name: typeof raw.channel_name === 'string' ? raw.channel_name : undefined,
+      tvg_id: raw.tvg_id === null || raw.tvg_id === undefined ? undefined : String(raw.tvg_id),
+      xmltv_id: raw.xmltv_id === null || raw.xmltv_id === undefined ? undefined : String(raw.xmltv_id),
+      channel_id:
+        raw.channel_id === null || raw.channel_id === undefined ? undefined : raw.channel_id,
+    };
+  }
+
   private async fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
     if (signal?.aborted) {
       throw new DOMException('The operation was aborted.', 'AbortError');
     }
 
     if (window.electronAPI?.net) {
-      return window.electronAPI.net.fetchJson<T>(url, {
-        'Accept': 'application/json',
-      });
+      const requestId = `xtream_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      const onAbort = () => {
+        void window.electronAPI?.net?.abort?.(requestId);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        return await window.electronAPI.net.fetchJson<T>(
+          url,
+          { Accept: 'application/json' },
+          undefined,
+          requestId
+        );
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+      }
     }
 
     const response = await fetch(url, {
       signal,
-      headers: { 'Accept': 'application/json' },
+      headers: { Accept: 'application/json' },
       cache: 'no-store',
     });
     if (!response.ok) {
@@ -85,10 +172,16 @@ export class XtreamApi {
   async getLiveStreams(categoryId?: string, signal?: AbortSignal): Promise<XtreamChannel[]> {
     const params: Record<string, string> = {};
     if (categoryId) params.category_id = categoryId;
-    return this.fetchJson<XtreamChannel[]>(
+    const streams = await this.fetchJson<Array<Partial<XtreamChannel> & Record<string, unknown>>>(
       this.buildUrl('get_live_streams', params),
       signal
     );
+
+    if (!Array.isArray(streams)) {
+      return [];
+    }
+
+    return streams.map((stream) => this.normalizeLiveChannel(stream));
   }
 
   getLiveStreamUrl(streamId: number, formatOverride?: 'ts' | 'm3u8'): string {

@@ -1,5 +1,6 @@
 package com.dylandos.iptv.ultimate.ui.screens.guide
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,22 +43,32 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import androidx.palette.graphics.Palette
 import coil.ImageLoader
 import coil.compose.AsyncImage
+import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.dylandos.iptv.ultimate.data.model.XtreamChannel
 import com.dylandos.iptv.ultimate.data.model.XtreamEpgProgram
+import com.dylandos.iptv.ultimate.ui.navigation.popBackStackSafeDebounced
 import com.dylandos.iptv.ultimate.ui.navigation.Screen
+import com.dylandos.iptv.ultimate.ui.navigation.navigateSafe
 import com.dylandos.iptv.ultimate.ui.screens.dvr.DvrViewModel
 import com.dylandos.iptv.ultimate.ui.theme.*
+
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Date
+import java.util.Locale
+import androidx.compose.ui.graphics.graphicsLayer
 
 /**
  * Extracts the dominant dark color from a channel logo URL using Palette API.
@@ -72,7 +83,11 @@ private fun rememberDominantColor(imageUrl: String?): Color {
         if (imageUrl.isNullOrBlank()) return@LaunchedEffect
         withContext(Dispatchers.IO) {
             try {
-                val loader  = ImageLoader(context)
+                // HIGH-007: Use the app-wide Coil singleton instead of constructing a
+                // new ImageLoader(context) here. Each ImageLoader() call spins up its own
+                // OkHttpClient + thread pool; on a 500-channel guide that wastes hundreds
+                // of MB and opens 500 separate connection pools.
+                val loader  = context.imageLoader  // Coil singleton from DylandosApp
                 val request = ImageRequest.Builder(context).data(imageUrl).allowHardware(false).build()
                 val result  = loader.execute(request)
                 val bitmap  = (result as? SuccessResult)
@@ -132,13 +147,21 @@ fun GuideScreen(
     val dvrState by dvrViewModel.uiState.collectAsState()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     // Dynamic row height from Settings
     val rowHeight = rowHeightForMode(uiState.rowHeightMode)
 
     // Shared state for synchronized scrolling
-    val hScrollState = rememberScrollState()
-    val listState    = rememberLazyListState()
+    val hScrollState = rememberScrollState(initial = uiState.horizontalScrollOffset)
+    val channelListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = uiState.verticalListFirstVisibleIndex,
+        initialFirstVisibleItemScrollOffset = uiState.verticalListFirstVisibleOffset
+    )
+    val programListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = uiState.verticalListFirstVisibleIndex,
+        initialFirstVisibleItemScrollOffset = uiState.verticalListFirstVisibleOffset
+    )
 
     // ── D-pad focus management ────────────────────────────────────────────────
     // gridFocusRequester: placed on the main guide grid Row so pressing DOWN
@@ -152,13 +175,30 @@ fun GuideScreen(
         List(uiState.categories.size) { FocusRequester() }
     }
 
-    // Focus the FIRST CATEGORY PILL (not the grid or the Back button) once loading
-    // finishes.  Runs whenever isLoading flips to false with categories available.
-    LaunchedEffect(uiState.isLoading, uiState.categories.isNotEmpty()) {
+    // Restore where the user left off: selected category + focused channel/grid position.
+    LaunchedEffect(
+        uiState.isLoading,
+        uiState.categories.size,
+        uiState.selectedCategoryId,
+        uiState.focusedChannelIndex,
+        uiState.verticalListFirstVisibleIndex
+    ) {
         if (!uiState.isLoading && uiState.categories.isNotEmpty()) {
-            // Give Compose one layout pass to attach the FocusRequester to the pill
+            val selectedCatIdx = uiState.categories
+                .indexOfFirst { it.categoryId == uiState.selectedCategoryId }
+                .let { if (it >= 0) it else 0 }
+            focusedCatIdx = selectedCatIdx
+            val shouldRestoreGridFocus =
+                uiState.focusedChannelIndex > 0 ||
+                uiState.verticalListFirstVisibleIndex > 0 ||
+                uiState.selectedCategoryId != "ALL"
+
             kotlinx.coroutines.delay(120)
-            runCatching { catFocusRequesters.getOrNull(0)?.requestFocus() }
+            if (shouldRestoreGridFocus) {
+                runCatching { gridFocusRequester.requestFocus() }
+            } else {
+                runCatching { catFocusRequesters.getOrNull(selectedCatIdx)?.requestFocus() }
+            }
         }
     }
 
@@ -166,49 +206,371 @@ fun GuideScreen(
     LaunchedEffect(uiState.focusedChannelIndex) {
         val idx = uiState.focusedChannelIndex
         if (uiState.filteredChannels.isNotEmpty() && idx >= 0) {
-            listState.animateScrollToItem(idx)
+            val visible = channelListState.layoutInfo.visibleItemsInfo
+            val firstVisible = visible.firstOrNull()?.index ?: channelListState.firstVisibleItemIndex
+            val lastVisible = visible.lastOrNull()?.index ?: firstVisible
+            val target = when {
+                idx < firstVisible -> idx
+                idx > lastVisible -> (idx - (visible.size - 1).coerceAtLeast(0)).coerceAtLeast(0)
+                else -> null
+            }
+            if (target != null) {
+                channelListState.scrollToItem(target)
+                programListState.scrollToItem(target)
+            }
         }
+    }
+
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.syncFocusedChannelFromPlayback()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Program options dialog state
     data class ProgramDialogData(
         val title: String, val channelName: String, val channelId: Int,
-        val startMs: Long, val endMs: Long
+        val startMs: Long, val endMs: Long, val canTimeShift: Boolean
+    )
+    data class GuideRecordMenuData(
+        val channel: XtreamChannel,
+        val currentProgram: XtreamEpgProgram?,
+        val nextProgram: XtreamEpgProgram?
     )
     var programDialog by remember { mutableStateOf<ProgramDialogData?>(null) }
+    var guideRecordMenu by remember { mutableStateOf<GuideRecordMenuData?>(null) }
     var recordingChannelToPick by remember { mutableStateOf<XtreamChannel?>(null) }
+    var pendingScheduleConflict by remember {
+        mutableStateOf<Triple<ProgramDialogData, List<com.dylandos.iptv.ultimate.ui.screens.dvr.ScheduledRecording>, () -> Unit>?>(null)
+    }
+
+    fun requestSchedule(
+        channelName: String,
+        channelId: Int,
+        programTitle: String,
+        startMs: Long,
+        endMs: Long,
+        closeDialog: () -> Unit
+    ) {
+        val conflicts = dvrViewModel.findOverlappingSchedules(startMs, endMs)
+        val doSchedule = {
+            dvrViewModel.scheduleRecordingByChannelId(
+                channelName = channelName,
+                channelId = channelId,
+                programTitle = programTitle,
+                startTimeMs = startMs,
+                endTimeMs = endMs
+            )
+            closeDialog()
+        }
+        if (conflicts.isEmpty()) {
+            doSchedule()
+        } else {
+            pendingScheduleConflict = Triple(
+                ProgramDialogData(programTitle, channelName, channelId, startMs, endMs, false),
+                conflicts,
+                doSchedule
+            )
+        }
+    }
+
+    fun requestSeriesOrKeywordRule(
+        type: String,
+        channelName: String,
+        channelId: Int,
+        keyword: String,
+        closeDialog: () -> Unit
+    ) {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val programs = uiState.epgData[channelId].orEmpty()
+        val needle = keyword.trim().lowercase()
+        val matches = programs.mapNotNull { p ->
+            val title = p.title.orEmpty()
+            val hay = title.lowercase()
+            val hit = when (type) {
+                "series" -> hay == needle || hay.startsWith(needle)
+                else -> hay.contains(needle)
+            }
+            if (!hit || p.stopTimestamp <= nowSec) null
+            else Triple(p.startTimestamp * 1000L, p.stopTimestamp * 1000L, title.ifBlank { keyword })
+        }.take(24)
+        val ruleConflicts = dvrViewModel.findRuleConflicts(matches)
+        val saveRuleAndMatches = {
+            dvrViewModel.scheduleRecordingByChannelId(
+                channelName = channelName,
+                channelId = channelId,
+                programTitle = "[$type] $keyword",
+                startTimeMs = matches.firstOrNull()?.first ?: System.currentTimeMillis(),
+                endTimeMs = matches.firstOrNull()?.second
+                    ?: (System.currentTimeMillis() + 3_600_000L),
+                recordingType = type,
+                matchKeyword = keyword
+            )
+            matches.forEach { (start, end, title) ->
+                if (dvrViewModel.findOverlappingSchedules(start, end).isEmpty()) {
+                    dvrViewModel.scheduleRecordingByChannelId(
+                        channelName = channelName,
+                        channelId = channelId,
+                        programTitle = title,
+                        startTimeMs = start,
+                        endTimeMs = end,
+                        recordingType = "once",
+                        matchKeyword = keyword
+                    )
+                }
+            }
+            closeDialog()
+        }
+        if (ruleConflicts.isEmpty()) {
+            saveRuleAndMatches()
+        } else {
+            val sample = ruleConflicts.first()
+            pendingScheduleConflict = Triple(
+                ProgramDialogData(
+                    "$type rule \"$keyword\" — ${ruleConflicts.size} conflict window(s)",
+                    channelName,
+                    channelId,
+                    sample.second.firstOrNull()?.scheduledStartMs ?: System.currentTimeMillis(),
+                    sample.second.firstOrNull()?.scheduledEndMs ?: System.currentTimeMillis(),
+                    false
+                ),
+                ruleConflicts.flatMap { it.second }.distinctBy { it.id },
+                saveRuleAndMatches
+            )
+        }
+    }
+
+    fun openRecordMenuForFocusedChannel() {
+        val channel = uiState.filteredChannels.getOrNull(uiState.focusedChannelIndex) ?: return
+        val nowSec = System.currentTimeMillis() / 1000L
+        val programs = uiState.epgData[channel.streamId].orEmpty().sortedBy { it.startTimestamp }
+        val current = programs.firstOrNull { nowSec in it.startTimestamp until it.stopTimestamp }
+        val next = programs.firstOrNull { it.startTimestamp > nowSec }
+        guideRecordMenu = GuideRecordMenuData(
+            channel = channel,
+            currentProgram = current,
+            nextProgram = next
+        )
+    }
 
     // Show schedule recording dialog when a program is tapped
     programDialog?.let { dlg ->
+        val nowMs = System.currentTimeMillis()
+        val canTimeShiftNow = dlg.canTimeShift && nowMs >= dlg.startMs
+        // Past programmes on archive-capable channels should always offer catch-up
+        // even when the EPG cell's hasArchive flag was missing.
+        val canCatchUpPast = dlg.endMs < nowMs && dlg.canTimeShift
+        val showWatchFromStart = canTimeShiftNow || canCatchUpPast
         AlertDialog(
             onDismissRequest = { programDialog = null },
             title = { Text(dlg.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             text  = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(dlg.channelName, color = TextSecondary, fontSize = 13.sp)
-                    val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                    val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).apply {
+                        timeZone = java.util.TimeZone.getDefault()
+                    }
                     val start = fmt.format(java.util.Date(dlg.startMs))
                     val end   = fmt.format(java.util.Date(dlg.endMs))
                     Text("$start – $end", color = TextTertiary, fontSize = 12.sp)
+
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = {
+                        viewModel.setActiveChannelByStreamId(dlg.channelId)
+                        programDialog = null
+                        navController.navigateSafe(Screen.Player.createRoute("live", dlg.channelId.toString(), "ts"))
+                    }) { Text("Watch Live", color = Accent) }
+
+                    if (showWatchFromStart) {
+                        TextButton(onClick = {
+                            viewModel.setActiveChannelByStreamId(dlg.channelId)
+                            viewModel.setPendingPlaybackTitle("${dlg.channelName} - ${dlg.title}")
+                            val token = viewModel.buildTimeShiftToken(
+                                streamId = dlg.channelId,
+                                startMs = dlg.startMs,
+                                endMs = dlg.endMs
+                            )
+                            programDialog = null
+                            navController.navigateSafe(Screen.Player.createRoute("timeshift", token, "ts"))
+                        }) { Text("Watch From Start", color = AccentBright) }
+                    }
+
+                    TextButton(onClick = {
+                        requestSchedule(
+                            channelName = dlg.channelName,
+                            channelId = dlg.channelId,
+                            programTitle = dlg.title,
+                            startMs = dlg.startMs,
+                            endMs = dlg.endMs,
+                            closeDialog = { programDialog = null }
+                        )
+                    }) { Text("Schedule Recording", color = AccentSecondary) }
+
+                    TextButton(onClick = {
+                        requestSeriesOrKeywordRule(
+                            type = "series",
+                            channelName = dlg.channelName,
+                            channelId = dlg.channelId,
+                            keyword = dlg.title,
+                            closeDialog = { programDialog = null }
+                        )
+                    }) { Text("Series Rule (same title)", color = AccentBright) }
+
+                    TextButton(onClick = {
+                        requestSeriesOrKeywordRule(
+                            type = "keyword",
+                            channelName = dlg.channelName,
+                            channelId = dlg.channelId,
+                            keyword = dlg.title,
+                            closeDialog = { programDialog = null }
+                        )
+                    }) { Text("Keyword Rule (EPG match)", color = AccentBright) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { programDialog = null }) { Text("Close") }
+            },
+            containerColor = BgSurface2,
+            titleContentColor = TextPrimary
+        )
+    }
+
+    guideRecordMenu?.let { menu ->
+        AlertDialog(
+            onDismissRequest = { guideRecordMenu = null },
+            title = {
+                Text(
+                    text = "${menu.channel.name} - Recording Options",
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = {
+                        navController.navigateSafe(
+                            Screen.Player.createRoute("live", menu.channel.streamId.toString(), "ts")
+                        )
+                        guideRecordMenu = null
+                    }) {
+                        Text("Watch Channel Now", color = Accent)
+                    }
+
+                    TextButton(onClick = {
+                        val accounts = dvrState.recordingAccounts
+                        if (accounts.size > 1) {
+                            recordingChannelToPick = menu.channel
+                        } else {
+                            dvrViewModel.recordLiveChannel(
+                                channelName = menu.channel.name,
+                                streamId = menu.channel.streamId,
+                                accountId = accounts.firstOrNull()?.id
+                            )
+                        }
+                        guideRecordMenu = null
+                    }) {
+                        Text("Record Channel Now", color = AccentSecondary)
+                    }
+
+                    menu.currentProgram?.let { current ->
+                        TextButton(onClick = {
+                            requestSchedule(
+                                channelName = menu.channel.name,
+                                channelId = menu.channel.streamId,
+                                programTitle = current.title.ifBlank { "Current Program" },
+                                startMs = current.startTimestamp * 1000L,
+                                endMs = current.stopTimestamp * 1000L,
+                                closeDialog = { guideRecordMenu = null }
+                            )
+                        }) {
+                            Text(
+                                text = "Record Current: ${current.title.ifBlank { "Current Program" }}",
+                                color = AccentSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    menu.nextProgram?.let { next ->
+                        TextButton(onClick = {
+                            requestSchedule(
+                                channelName = menu.channel.name,
+                                channelId = menu.channel.streamId,
+                                programTitle = next.title.ifBlank { "Next Program" },
+                                startMs = next.startTimestamp * 1000L,
+                                endMs = next.stopTimestamp * 1000L,
+                                closeDialog = { guideRecordMenu = null }
+                            )
+                        }) {
+                            Text(
+                                text = "Schedule Next: ${next.title.ifBlank { "Next Program" }}",
+                                color = AccentSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (menu.currentProgram == null && menu.nextProgram == null) {
+                        Text(
+                            text = "No EPG entries loaded for this channel yet.",
+                            color = TextTertiary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { guideRecordMenu = null }) { Text("Close") }
+            },
+            containerColor = BgSurface2,
+            titleContentColor = TextPrimary
+        )
+    }
+
+    pendingScheduleConflict?.let { (dlg, conflicts, proceed) ->
+        AlertDialog(
+            onDismissRequest = { pendingScheduleConflict = null },
+            title = { Text("Recording Conflict", maxLines = 1) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "\"${dlg.title}\" overlaps ${conflicts.size} scheduled recording(s):",
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    conflicts.take(4).forEach { c ->
+                        Text(
+                            "• ${c.programTitle} (${c.channelName}) — ${c.formattedTime()}",
+                            color = StatusWarning,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (conflicts.size > 4) {
+                        Text("…and ${conflicts.size - 4} more", color = TextTertiary, fontSize = 12.sp)
+                    }
+                    Text(
+                        "Firestick can run up to 3 concurrent recordings. Schedule anyway?",
+                        color = TextTertiary,
+                        fontSize = 12.sp
+                    )
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    programDialog = null
-                    navController.navigate(Screen.Player.createRoute("live", dlg.channelId.toString(), "ts"))
-                }) { Text("Watch Now", color = Accent) }
+                    pendingScheduleConflict = null
+                    proceed()
+                }) { Text("Schedule Anyway", color = AccentSecondary) }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    dvrViewModel.scheduleRecordingByChannelId(
-                        channelName = dlg.channelName,
-                        channelId = dlg.channelId,
-                        programTitle = dlg.title,
-                        startTimeMs = dlg.startMs,
-                        endTimeMs = dlg.endMs
-                    )
-                    programDialog = null
-                }) { Text("📹 Schedule Recording", color = AccentSecondary) }
+                TextButton(onClick = { pendingScheduleConflict = null }) { Text("Cancel") }
             },
             containerColor = BgSurface2,
             titleContentColor = TextPrimary
@@ -266,11 +628,39 @@ fun GuideScreen(
 
     LaunchedEffect(Unit) { viewModel.loadIfNeeded() }
 
+    // Keep both columns vertically synchronized using channel list as source-of-truth.
+    LaunchedEffect(channelListState, programListState) {
+        snapshotFlow { channelListState.firstVisibleItemIndex to channelListState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (index, offset) ->
+                viewModel.onGuideVerticalScrollChanged(index, offset)
+                val needsSync = programListState.firstVisibleItemIndex != index ||
+                    programListState.firstVisibleItemScrollOffset != offset
+                if (needsSync) {
+                    programListState.scrollToItem(index, offset)
+                }
+            }
+    }
+
+    LaunchedEffect(hScrollState) {
+        snapshotFlow { hScrollState.value }
+            .distinctUntilChanged()
+            .collect { scrollPx ->
+                viewModel.onGuideHorizontalScrollChanged(scrollPx)
+            }
+    }
+
     // Viewport-based EPG loading: notify ViewModel when visible rows change
-    LaunchedEffect(listState.firstVisibleItemIndex, listState.layoutInfo.visibleItemsInfo.size) {
-        val first = listState.firstVisibleItemIndex
-        val count = listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
-        viewModel.onVisibleChannelsChanged(first, first + count - 1)
+    LaunchedEffect(programListState) {
+        snapshotFlow {
+            val first = programListState.firstVisibleItemIndex
+            val count = programListState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
+            first to (first + count - 1)
+        }
+            .distinctUntilChanged()
+            .collect { (first, last) ->
+                viewModel.onVisibleChannelsChanged(first, last)
+            }
     }
 
     // Root Box: intercepts D-pad for the entire guide screen.
@@ -279,7 +669,7 @@ fun GuideScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgBase)
+            .dylandosScreenBackground()
             .onKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
                 when (event.key) {
@@ -300,7 +690,8 @@ fun GuideScreen(
                     Key.DirectionCenter, Key.Enter -> {
                         val ch = uiState.filteredChannels.getOrNull(uiState.focusedChannelIndex)
                         if (ch != null) {
-                            navController.navigate(
+                            viewModel.setActiveChannel(uiState.focusedChannelIndex)
+                            navController.navigateSafe(
                                 Screen.Player.createRoute("live", ch.streamId.toString(), "ts")
                             )
                         }
@@ -312,19 +703,23 @@ fun GuideScreen(
                     Key.DirectionLeft -> {
                         scope.launch {
                             val delta = with(density) { (DP_PER_MINUTE * 30).toPx().toInt() }
-                            hScrollState.animateScrollTo((hScrollState.value - delta).coerceAtLeast(0))
+                            hScrollState.scrollTo((hScrollState.value - delta).coerceAtLeast(0))
                         }
                         true
                     }
                     Key.DirectionRight -> {
                         scope.launch {
                             val delta = with(density) { (DP_PER_MINUTE * 30).toPx().toInt() }
-                            hScrollState.animateScrollTo((hScrollState.value + delta).coerceAtMost(hScrollState.maxValue))
+                            hScrollState.scrollTo((hScrollState.value + delta).coerceAtMost(hScrollState.maxValue))
                         }
                         true
                     }
+                    Key.Menu -> {
+                        openRecordMenuForFocusedChannel()
+                        true
+                    }
                     Key.Back -> {
-                        navController.popBackStack()
+                        navController.popBackStackSafeDebounced()
                         true
                     }
                     else -> false
@@ -346,7 +741,7 @@ fun GuideScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                IconButton(onClick = { navController.popBackStack() }) {
+                IconButton(onClick = { navController.popBackStackSafeDebounced() }) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Accent)
                 }
                 Text(
@@ -394,6 +789,20 @@ fun GuideScreen(
                 }
             }
         }
+
+        GuideCommandDeck(
+            channel = uiState.filteredChannels.getOrNull(uiState.focusedChannelIndex),
+            programs = uiState.filteredChannels.getOrNull(uiState.focusedChannelIndex)
+                ?.let { uiState.epgData[it.streamId] }
+                ?: emptyList(),
+            channelIndex = uiState.focusedChannelIndex,
+            channelCount = uiState.filteredChannels.size,
+            windowLabel = formatWindowLabel(uiState.windowStartMs),
+            guideItemCount = uiState.epgData.values.sumOf { it.size },
+            matchLabel = if (uiState.epgQueriedChannels > 0) {
+                "EPG match ${uiState.epgMatchedChannels}/${uiState.epgQueriedChannels}"
+            } else null
+        )
 
         when {
             uiState.isLoading -> {
@@ -461,8 +870,8 @@ fun GuideScreen(
 
                         // Hot-pink neon scale pop when D-pad cursor lands on this pill
                         val pillScale by animateFloatAsState(
-                            targetValue = if (isFocused) 1.09f else 1f,
-                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                            targetValue = if (isFocused) 1.04f else 1f,
+                            animationSpec = androidx.compose.animation.core.tween(150),
                             label = "catPillScale$idx"
                         )
 
@@ -483,7 +892,10 @@ fun GuideScreen(
                                 else       -> null
                             },
                             modifier = Modifier
-                                .scale(pillScale)
+                                .graphicsLayer {
+                                    scaleX = pillScale
+                                    scaleY = pillScale
+                                }
                                 .then(if (fr != null) Modifier.focusRequester(fr) else Modifier)
                                 .focusable(interactionSource = interactionSource)
                                 .onKeyEvent { keyEvent ->
@@ -565,15 +977,17 @@ fun GuideScreen(
                         // Synchronized vertical scroll (same listState as program grid)
                         // weight(1f) ensures it takes remaining height after the corner Box
                         LazyColumn(
-                            state = listState,
+                            state = channelListState,
                             modifier = Modifier.weight(1f)
                         ) {
                             itemsIndexed(uiState.filteredChannels, key = { idx, ch -> "${ch.streamId}_$idx" }) { idx, channel ->
                                 ChannelInfoCell(
                                     channel = channel,
                                     isFocused = uiState.focusedChannelIndex == idx,
+                                    isFavorite = channel.streamId in uiState.favoriteChannelIds,
                                     rowHeight = rowHeight,
                                     showChannelNumber = uiState.showChannelNumbers,
+                                    onFavorite = { viewModel.toggleFavoriteChannel(channel) },
                                     onRecord = {
                                         val accounts = dvrState.recordingAccounts
                                         if (accounts.size > 1) {
@@ -588,7 +1002,8 @@ fun GuideScreen(
                                     },
                                     onPlay = {
                                         viewModel.setFocusedChannel(idx)
-                                        navController.navigate(
+                                        viewModel.setActiveChannel(idx)
+                                        navController.navigateSafe(
                                             Screen.Player.createRoute("live", channel.streamId.toString(), "ts")
                                         )
                                     }
@@ -618,18 +1033,25 @@ fun GuideScreen(
                                 windowStartMs       = uiState.windowStartMs,
                                 windowEndMs         = uiState.windowEndMs,
                                 hScrollState        = hScrollState,
-                                listState           = listState,
+                                listState           = programListState,
                                 rowHeight           = rowHeight,
+                                dpPerMinute         = DP_PER_MINUTE,
                                 focusedChannelIndex = uiState.focusedChannelIndex,
                                 modifier            = Modifier.weight(1f),
-                                onProgramSelected   = { channelId, channelName, title, startMs, endMs ->
+                                onProgramSelected   = { channelId, channelName, title, startMs, endMs, hasArchive ->
                                     viewModel.focusChannelByStreamId(channelId)
+                                    val channelHasArchive = uiState.filteredChannels
+                                        .firstOrNull { it.streamId == channelId }
+                                        ?.tvArchive
+                                        ?.let { it > 0 }
+                                        ?: false
                                     programDialog = ProgramDialogData(
                                         title       = title,
                                         channelName = channelName,
                                         channelId   = channelId,
                                         startMs     = startMs,
-                                        endMs       = endMs
+                                        endMs       = endMs,
+                                        canTimeShift = hasArchive || channelHasArchive
                                     )
                                 }
                             )
@@ -649,21 +1071,158 @@ fun GuideScreen(
     } // end root Box (D-pad handler)
 }
 
+@Composable
+private fun GuideCommandDeck(
+    channel: XtreamChannel?,
+    programs: List<XtreamEpgProgram>,
+    channelIndex: Int,
+    channelCount: Int,
+    windowLabel: String,
+    guideItemCount: Int,
+    matchLabel: String? = null
+) {
+    val now = System.currentTimeMillis()
+    val nowSec = now / 1000L
+    val current = programs.firstOrNull { it.startTimestamp <= nowSec && it.stopTimestamp > nowSec }
+        ?: programs.firstOrNull()
+    val next = current?.let { active -> programs.firstOrNull { it.startTimestamp >= active.stopTimestamp } }
+        ?: programs.drop(1).firstOrNull()
+    val progress = if (current != null) {
+        val start = current.startTimestamp * 1000L
+        val end = current.stopTimestamp * 1000L
+        if (end > start) ((now - start).toFloat() / (end - start).toFloat()).coerceIn(0f, 1f) else 0f
+    } else 0f
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        color = BgSurface2.copy(alpha = 0.88f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, Accent.copy(alpha = 0.26f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            Accent.copy(alpha = 0.12f),
+                            AccentBlue.copy(alpha = 0.08f),
+                            Color.Transparent
+                        )
+                    )
+                )
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(BgSurface3),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!channel?.streamIcon.isNullOrBlank()) {
+                    AsyncImage(
+                        model = channel?.streamIcon,
+                        contentDescription = channel?.name,
+                        modifier = Modifier.fillMaxSize().padding(6.dp),
+                        contentScale = ContentScale.Fit
+                    )
+                } else {
+                    Icon(Icons.Default.LiveTv, null, tint = Accent, modifier = Modifier.size(26.dp))
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = channel?.name ?: "Guide Command Center",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    GuideDeckChip("ROW ${if (channelCount > 0) channelIndex + 1 else 0}/$channelCount", Accent)
+                }
+                Text(
+                    text = current?.title?.ifBlank { "No guide title" } ?: "Move through the guide to inspect programs",
+                    color = TextAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                    color = Accent,
+                    trackColor = Color.White.copy(alpha = 0.10f)
+                )
+                Text(
+                    text = "Next: ${next?.title?.ifBlank { "TBA" } ?: "TBA"}",
+                    color = TextSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "MENU stars this channel for the ★ Favorites guide tab",
+                    color = TextTertiary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                GuideDeckChip(windowLabel, AccentBlue)
+                GuideDeckChip("%,d guide items".format(guideItemCount), StatusSuccess)
+                if (!matchLabel.isNullOrBlank()) {
+                    GuideDeckChip(matchLabel, AccentSecondary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GuideDeckChip(label: String, color: Color) {
+    Surface(
+        color = color.copy(alpha = 0.13f),
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.34f))
+    ) {
+        Text(
+            text = label,
+            color = color,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+    }
+}
+
 // ── Channel Info Cell (left fixed column) ─────────────────────────────────────
 
 @Composable
 private fun ChannelInfoCell(
     channel: XtreamChannel,
     isFocused: Boolean,
+    isFavorite: Boolean,
     rowHeight: Dp,
     showChannelNumber: Boolean = true,
+    onFavorite: () -> Unit,
     onRecord: () -> Unit,
     onPlay: () -> Unit
 ) {
     val dominantColor = rememberDominantColor(channel.streamIcon)
     val interactionSource = remember { MutableInteractionSource() }
-    val isCellFocused by interactionSource.collectIsFocusedAsState()
-    val showHighlight = isFocused || isCellFocused
+    val showHighlight = isFocused
 
     Box(
         modifier = Modifier
@@ -687,6 +1246,7 @@ private fun ChannelInfoCell(
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
                 when (event.key) {
                     Key.DirectionCenter, Key.Enter -> { onPlay(); true }
+                    Key.Menu -> { onFavorite(); true }
                     else -> false
                 }
             }
@@ -738,6 +1298,18 @@ private fun ChannelInfoCell(
 
             // Record button
             IconButton(
+                onClick = onFavorite,
+                modifier = Modifier.size(26.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Star,
+                    contentDescription = "Favorite",
+                    tint = if (isFavorite) StatusWarning else TextTertiary.copy(alpha = 0.8f),
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+
+            IconButton(
                 onClick = onRecord,
                 modifier = Modifier.size(28.dp)
             ) {
@@ -761,7 +1333,11 @@ private fun TimeRulerRow(
     hScrollState: androidx.compose.foundation.ScrollState
 ) {
     val now = System.currentTimeMillis()
-    val sdf = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
+    val sdf = remember {
+        SimpleDateFormat("h:mm a", Locale.getDefault()).apply {
+            timeZone = java.util.TimeZone.getDefault()
+        }
+    }
     val slotCount = windowMinutes / 30
     val slotWidthDp = DP_PER_MINUTE * 30
 
@@ -838,17 +1414,6 @@ private fun ProgramRow(
             .height(rowHeight)
             .background(if (isFocusedRow) BgSurface2.copy(alpha = 0.5f) else Color.Transparent)
             .horizontalScroll(hScrollState)
-            // D-pad UP/DOWN in program rows: call zap functions directly so the channel
-            // list scrolls correctly even with 200+ channels. This is more reliable than
-            // focusManager.moveFocus(FocusDirection.Down) which can lose focus in long lists.
-            .onKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
-                when (event.key) {
-                    Key.DirectionUp   -> { onZapUp();   true }
-                    Key.DirectionDown -> { onZapDown(); true }
-                    else -> false
-                }
-            }
     ) {
         if (programs.isEmpty()) {
             Box(
@@ -1054,9 +1619,13 @@ private fun NowIndicator(
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 private fun formatWindowLabel(windowStartMs: Long): String =
-    SimpleDateFormat("EEE, MMM d  h:mm a", Locale.getDefault()).format(Date(windowStartMs))
+    SimpleDateFormat("EEE, MMM d  h:mm a", Locale.getDefault()).apply {
+        timeZone = java.util.TimeZone.getDefault()
+    }.format(Date(windowStartMs))
 
 private fun formatProgramTime(startMs: Long, endMs: Long): String {
-    val sdf = SimpleDateFormat("h:mm a", Locale.getDefault())
+    val sdf = SimpleDateFormat("h:mm a", Locale.getDefault()).apply {
+        timeZone = java.util.TimeZone.getDefault()
+    }
     return "${sdf.format(Date(startMs))} – ${sdf.format(Date(endMs))}"
 }

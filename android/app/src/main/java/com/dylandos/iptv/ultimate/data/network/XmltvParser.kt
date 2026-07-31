@@ -6,7 +6,9 @@ import org.xmlpull.v1.XmlPullParser
 import timber.log.Timber
 import java.io.InputStream
 import java.text.SimpleDateFormat
+import java.util.LinkedHashSet
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * DYLANDOS IPTV ULTIMATE — XMLTV Streaming Parser
@@ -15,49 +17,157 @@ import java.util.Locale
  * Uses Android XmlPullParser (streaming SAX-style) to handle large files (50 MB+)
  * without loading the entire document into memory.
  *
- * XMLTV example:
- *   <programme start="20260420180000 +0000" stop="20260420190000 +0000" channel="bbcone.uk">
- *     <title>Show Title</title>
- *     <desc>Description of the show.</desc>
- *   </programme>
+ * Programmes are stored once under the canonical XMLTV channel id. Display-name /
+ * id variants are returned separately as alias → canonical mappings so Room does
+ * not N× duplicate every programme row.
+ *
+ * Timezone rules:
+ * - Timestamps with an explicit offset (`±HHMM` / `±HH:MM` / trailing `Z`) are parsed
+ *   as absolute instants (correct on every Fire TV timezone).
+ * - Offset-less `yyyyMMddHHmmss` values are interpreted in [sourceTimeZone], never the
+ *   device zone — device-local parsing was shifting whole grids on Firestick.
  */
 object XmltvParser {
 
-    // ThreadLocal so multiple coroutines can parse concurrently
-    private val dateFormat = ThreadLocal.withInitial {
-        SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US).apply { isLenient = false }
+    data class ParseResult(
+        val programs: List<EpgProgramEntity>,
+        /** Every known alias (id, display-name, normalised keys) → canonical channel id. */
+        val aliasToCanonical: Map<String, String>
+    )
+
+    private val dateFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US).apply {
+                isLenient = false
+                // Pattern includes an explicit offset; formatter TZ is unused for those.
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
     }
 
-    private fun parseTime(raw: String): Long =
-        try {
-            dateFormat.get()?.parse(raw.trim())?.time ?: 0L
-        } catch (e: Exception) {
-            Timber.w("XMLTV: could not parse time '$raw'")
-            0L
+    /**
+     * Parse a single XMLTV start/stop attribute into UTC epoch millis.
+     *
+     * @param sourceTimeZone Zone used only when the timestamp has no offset suffix.
+     */
+    fun parseTime(raw: String, sourceTimeZone: TimeZone = TimeZone.getTimeZone("UTC")): Long {
+        if (raw.isBlank()) return 0L
+
+        var cleaned = raw.trim()
+            .replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
+            .replace(Regex("(\\d{14})([Zz])$"), "$1 +0000")
+            .replace(Regex("(\\d{14})([+-]\\d{4})$"), "$1 $2")
+
+        // Offset-less wall clock → interpret in the feed/provider zone, not device TZ.
+        if (Regex("^\\d{14}$").matches(cleaned)) {
+            val local = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply {
+                isLenient = false
+                timeZone = sourceTimeZone
+            }.parse(cleaned)
+            val offsetMinutes = sourceTimeZone.getOffset(local?.time ?: System.currentTimeMillis()) / 60_000
+            val sign = if (offsetMinutes >= 0) "+" else "-"
+            val absolute = kotlin.math.abs(offsetMinutes)
+            cleaned += " %s%02d%02d".format(Locale.US, sign, absolute / 60, absolute % 60)
         }
 
+        return try {
+            dateFormat.get()?.parse(cleaned)?.time ?: 0L
+        } catch (e: Exception) {
+            Timber.w("XMLTV: could not parse time '$raw' (normalized: '$cleaned')")
+            0L
+        }
+    }
+
+    private fun normalizeChannelId(value: String): String =
+        value.trim()
+            .lowercase(Locale.US)
+            .replace(" ", "")
+            .replace("_", "")
+
+    private fun channelKeys(value: String): Set<String> {
+        val normalized = normalizeChannelId(value)
+        val withoutSuffix = normalized.substringBefore('.')
+        return setOf(normalized, withoutSuffix)
+    }
+
     /**
-     * Parse [stream] as XMLTV XML and return all <programme> entries as [EpgProgramEntity].
-     * The caller is responsible for closing the stream.
+     * Parse [stream] as XMLTV XML.
+     * Programmes are emitted once per canonical channel id; aliases are returned separately.
+     *
+     * @param sourceTimeZone Zone for offset-less timestamps (provider TZ or feed region).
      */
-    fun parse(stream: InputStream): List<EpgProgramEntity> {
+    fun parse(
+        stream: InputStream,
+        acceptedChannelIds: Set<String> = emptySet(),
+        maxPrograms: Int = Int.MAX_VALUE,
+        sourceTimeZone: TimeZone = TimeZone.getTimeZone("UTC")
+    ): ParseResult {
         val programs = mutableListOf<EpgProgramEntity>()
+        val channelAliases = mutableMapOf<String, Set<String>>()
+        val aliasToCanonical = LinkedHashMap<String, String>()
+        val acceptedKeys = acceptedChannelIds
+            .flatMapTo(hashSetOf()) { channelKeys(it) }
+        val now = System.currentTimeMillis()
+        val earliestUseful = now - 6 * 3_600_000L
+        val latestUseful = now + 8 * 24 * 3_600_000L
+
+        fun rememberAliases(canonical: String, aliases: Collection<String>) {
+            if (canonical.isBlank()) return
+            aliasToCanonical.putIfAbsent(canonical, canonical)
+            aliasToCanonical.putIfAbsent(canonical.lowercase(Locale.US), canonical)
+            for (alias in aliases) {
+                if (alias.isBlank()) continue
+                aliasToCanonical.putIfAbsent(alias, canonical)
+                aliasToCanonical.putIfAbsent(alias.lowercase(Locale.US), canonical)
+                for (key in channelKeys(alias)) {
+                    aliasToCanonical.putIfAbsent(key, canonical)
+                }
+            }
+        }
+
         try {
             val parser = Xml.newPullParser().apply { setInput(stream, "UTF-8") }
             var event = parser.eventType
 
             while (event != XmlPullParser.END_DOCUMENT) {
-                if (event == XmlPullParser.START_TAG && parser.name == "programme") {
+                if (programs.size >= maxPrograms) break
+                if (event == XmlPullParser.START_TAG && parser.name == "channel") {
+                    val channelId = parser.getAttributeValue(null, "id") ?: ""
+                    val aliases = LinkedHashSet<String>()
+                    if (channelId.isNotBlank()) {
+                        aliases.add(channelId)
+                        aliases.add(channelId.lowercase(Locale.US))
+                        aliases.addAll(channelKeys(channelId))
+                    }
+
+                    var inner = parser.next()
+                    while (!(inner == XmlPullParser.END_TAG && parser.name == "channel")) {
+                        if (inner == XmlPullParser.START_TAG && parser.name == "display-name") {
+                            val displayName = parser.nextText().trim()
+                            if (displayName.isNotBlank()) {
+                                aliases.add(displayName)
+                                aliases.add(displayName.lowercase(Locale.US))
+                                aliases.addAll(channelKeys(displayName))
+                            }
+                        }
+                        inner = parser.next()
+                    }
+
+                    if (channelId.isNotBlank() && aliases.isNotEmpty()) {
+                        channelAliases[channelId] = aliases
+                        rememberAliases(channelId, aliases)
+                    }
+                } else if (event == XmlPullParser.START_TAG && parser.name == "programme") {
                     val startRaw  = parser.getAttributeValue(null, "start")   ?: ""
                     val stopRaw   = parser.getAttributeValue(null, "stop")    ?: ""
                     val channelId = parser.getAttributeValue(null, "channel") ?: ""
-                    val startMs   = parseTime(startRaw)
-                    val stopMs    = parseTime(stopRaw)
+                    val startMs   = parseTime(startRaw, sourceTimeZone)
+                    val stopMs    = parseTime(stopRaw, sourceTimeZone)
+                    val channelAccepted = acceptedKeys.isEmpty() ||
+                        channelKeys(channelId).any { it in acceptedKeys }
 
                     var title = ""
                     var desc  = ""
 
-                    // Drain child elements until </programme>
                     var inner = parser.next()
                     while (!(inner == XmlPullParser.END_TAG && parser.name == "programme")) {
                         if (inner == XmlPullParser.START_TAG) {
@@ -69,7 +179,20 @@ object XmltvParser {
                         inner = parser.next()
                     }
 
-                    if (channelId.isNotEmpty() && title.isNotEmpty() && startMs > 0L && stopMs > startMs) {
+                    if (
+                        channelAccepted &&
+                        channelId.isNotEmpty() &&
+                        title.isNotEmpty() &&
+                        startMs > 0L &&
+                        stopMs > startMs &&
+                        stopMs >= earliestUseful &&
+                        startMs <= latestUseful
+                    ) {
+                        val aliases = linkedSetOf(channelId, channelId.lowercase(Locale.US))
+                        aliases.addAll(channelKeys(channelId))
+                        channelAliases[channelId]?.let { aliases.addAll(it) }
+                        rememberAliases(channelId, aliases)
+
                         programs.add(
                             EpgProgramEntity(
                                 channelId   = channelId,
@@ -86,7 +209,10 @@ object XmltvParser {
         } catch (e: Exception) {
             Timber.e(e, "XMLTV parse error after ${programs.size} programs")
         }
-        Timber.d("XMLTV: parsed ${programs.size} programs")
-        return programs
+        Timber.d(
+            "XMLTV: parsed ${programs.size} programs, ${aliasToCanonical.size} aliases " +
+                "(zone=${sourceTimeZone.id})"
+        )
+        return ParseResult(programs = programs, aliasToCanonical = aliasToCanonical)
     }
 }

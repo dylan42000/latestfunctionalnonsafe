@@ -22,7 +22,7 @@ private const val EXT_STORAGE_AUTHORITY = "com.android.externalstorage.documents
  */
 fun downloadDocumentIdForVolume(context: Context, vol: StorageVolume?): String? {
     if (vol == null) return null
-    if (vol.isPrimary) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && vol.isPrimary) {
         return "primary:Download"
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -31,7 +31,7 @@ fun downloadDocumentIdForVolume(context: Context, vol: StorageVolume?): String? 
             return "$u:Download"
         }
     }
-    val sm = context.getSystemService(StorageManager::class.java) ?: return null
+    val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager ?: return null
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
         for (dir in context.getExternalFilesDirs(null).filterNotNull()) {
             val v = sm.getStorageVolume(dir) ?: continue
@@ -58,7 +58,7 @@ fun buildDownloadTreeInitialUri(context: Context, vol: StorageVolume?): Uri? {
  */
 fun openTreeIntentForVolume(context: Context, vol: StorageVolume?): Intent {
     val initial = buildDownloadTreeInitialUri(context, vol)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && vol != null) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && vol != null) {
         val t = runCatching { vol.createOpenDocumentTreeIntent() }.getOrNull()
         if (t != null) {
             t.addFlags(
@@ -84,15 +84,13 @@ fun genericOpenTreeIntent(context: Context, initial: Uri? = null): Intent {
             Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
             Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
     )
-    val toUse = initial ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-        runCatching {
-            DocumentsContract.buildTreeDocumentUri(EXT_STORAGE_AUTHORITY, "primary:Download")
-        }.getOrNull()
-    } else null
+    val toUse = initial ?: runCatching {
+        DocumentsContract.buildTreeDocumentUri(EXT_STORAGE_AUTHORITY, "primary:Download")
+    }.getOrNull()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && toUse != null) {
         i.putExtra(DocumentsContract.EXTRA_INITIAL_URI, toUse)
     }
-    if (BuildConfig.DEBUG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+    if (BuildConfig.DEBUG) {
         i.putExtra(Intent.EXTRA_LOCAL_ONLY, false)
     }
     return i

@@ -2,6 +2,7 @@ package com.dylandos.iptv.ultimate.workers
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import androidx.hilt.work.HiltWorker
 import androidx.work.*
 import com.dylandos.iptv.ultimate.data.repository.DvrRecordingRepository
@@ -50,8 +51,15 @@ class ScheduledRecordingWorker @AssistedInject constructor(
         }
         val channelName   = inputData.getString(KEY_CHANNEL_NAME) ?: "Channel"
         val channelId     = inputData.getInt(KEY_CHANNEL_ID, -1)
-        val durationMs    = inputData.getLong(KEY_DURATION_MS, 3_600_000L)
+        val stopAtMs      = inputData.getLong(KEY_STOP_AT_MS, 0L)
         val storageUri    = inputData.getString(KEY_STORAGE_URI)
+        val providerName  = inputData.getString(KEY_PROVIDER_NAME)
+
+        if (stopAtMs in 1..System.currentTimeMillis()) {
+            Timber.w("ScheduledRecordingWorker: $recordingId is already past its stop time")
+            dvrRepository.removeScheduled(recordingId)
+            return Result.success()
+        }
 
         // Check slot availability
         val active = dvrRepository.activeCount()
@@ -70,12 +78,19 @@ class ScheduledRecordingWorker @AssistedInject constructor(
             putExtra(RecordingService.EXTRA_STREAM_URL,   streamUrl)
             putExtra(RecordingService.EXTRA_CHANNEL_NAME, channelName)
             storageUri?.let { putExtra(RecordingService.EXTRA_STORAGE_URI, it) }
+            providerName?.let { putExtra(RecordingService.EXTRA_PROVIDER_NAME, it) }
+            if (stopAtMs > 0L) putExtra(RecordingService.EXTRA_STOP_AT_MS, stopAtMs)
         }
-        context.startForegroundService(startIntent)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(startIntent)
+        } else {
+            context.startService(startIntent)
+        }
 
-        // Schedule the stop worker after durationMs
+        // Durable fallback for the service's exact AlarmManager auto-stop.
+        val remainingMs = (stopAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
         val stopRequest = OneTimeWorkRequestBuilder<StopRecordingWorker>()
-            .setInitialDelay(durationMs, TimeUnit.MILLISECONDS)
+            .setInitialDelay(remainingMs, TimeUnit.MILLISECONDS)
             .setInputData(workDataOf(StopRecordingWorker.KEY_RECORDING_ID to recordingId))
             .addTag("stop_$recordingId")
             .build()
@@ -99,12 +114,14 @@ class ScheduledRecordingWorker @AssistedInject constructor(
         const val KEY_STREAM_URL   = "stream_url"
         const val KEY_CHANNEL_NAME = "channel_name"
         const val KEY_CHANNEL_ID   = "channel_id"
-        const val KEY_DURATION_MS  = "duration_ms"
+        const val KEY_STOP_AT_MS   = "stop_at_ms"
         const val KEY_STORAGE_URI  = "storage_uri"
+        const val KEY_PROVIDER_NAME = "provider_name"
 
         /**
          * Schedule a one-time recording that starts at [startTimeMs].
-         * A pre-buffer of 60 seconds is subtracted so the recording starts slightly early.
+         * Runs shortly after the exact alarm as a durable backup. The service
+         * ignores duplicate recording IDs, so this cannot create a second writer.
          */
         fun schedule(
             context: Context,
@@ -112,14 +129,13 @@ class ScheduledRecordingWorker @AssistedInject constructor(
             streamUrl: String,
             channelName: String,
             channelId: Int,
-            startTimeMs: Long,
-            durationMs: Long,
-            storageUri: String? = null
+            triggerAtMs: Long,
+            stopAtMs: Long,
+            storageUri: String? = null,
+            providerName: String? = null
         ): String {
-            val preBufferMs = 60_000L           // start 1 minute early
-            val delayMs = (startTimeMs - preBufferMs - System.currentTimeMillis())
+            val delayMs = (triggerAtMs + 45_000L - System.currentTimeMillis())
                 .coerceAtLeast(0L)
-            val totalDuration = durationMs + preBufferMs
 
             val request = OneTimeWorkRequestBuilder<ScheduledRecordingWorker>()
                 .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
@@ -128,8 +144,9 @@ class ScheduledRecordingWorker @AssistedInject constructor(
                     KEY_STREAM_URL   to streamUrl,
                     KEY_CHANNEL_NAME to channelName,
                     KEY_CHANNEL_ID   to channelId,
-                    KEY_DURATION_MS  to totalDuration,
-                    KEY_STORAGE_URI  to storageUri
+                    KEY_STOP_AT_MS   to stopAtMs,
+                    KEY_STORAGE_URI  to storageUri,
+                    KEY_PROVIDER_NAME to providerName
                 ))
                 .addTag("scheduled_recording")
                 .addTag("scheduled_$recordingId")

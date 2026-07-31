@@ -5,6 +5,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -15,10 +16,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.dylandos.iptv.ultimate.ui.theme.DylandosPalette
@@ -62,15 +65,13 @@ fun NavigationSidebar(
     onNavigate: (String) -> Unit,
     isExpanded: Boolean = false,
     onExpandedChange: (Boolean) -> Unit = {},
+    activeItemFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier,
 ) {
     // Animated width: 80 dp collapsed ↔ 240 dp expanded
     val width by animateIntAsState(
         targetValue = if (isExpanded) 240 else 80,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioLowBouncy,
-            stiffness    = Spring.StiffnessMedium,
-        ),
+        animationSpec = tween(150),
         label = "sidebarWidth",
     )
 
@@ -95,20 +96,20 @@ fun NavigationSidebar(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // "D" brand logo tile
+            // Compact brand tile
             Box(
                 modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(
-                        Brush.linearGradient(DylandosPalette.GradientPrimary)
+                        Brush.linearGradient(listOf(Color(0xFFFF4D5F), Color(0xFF8B5CF6)))
                     ),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text  = "D",
                     style = MaterialTheme.typography.headlineMedium,
-                    color = DylandosPalette.TextOnCyan,
+                    color = Color.White,
                 )
             }
 
@@ -124,6 +125,7 @@ fun NavigationSidebar(
                     isExpanded = isExpanded,
                     onClick    = { onNavigate(item.route) },
                     onFocused  = { onExpandedChange(true) },
+                    focusRequester = activeItemFocusRequester.takeIf { currentRoute == item.route },
                 )
             }
         }
@@ -137,6 +139,7 @@ fun NavigationSidebar(
             isExpanded   = isExpanded,
             onClick      = { onNavigate("settings") },
             onFocused    = { onExpandedChange(true) },
+            focusRequester = activeItemFocusRequester.takeIf { currentRoute == "settings" },
         )
     }
 }
@@ -154,13 +157,14 @@ private fun SidebarItem(
     isExpanded: Boolean,
     onClick: () -> Unit,
     onFocused: () -> Unit,
+    focusRequester: FocusRequester?,
 ) {
     var isFocused by remember { mutableStateOf(false) }
 
     // Background: transparent → GlassLight (focused) → CyanAlpha20 (selected)
     val bgColor by animateColorAsState(
         targetValue = when {
-            isSelected -> DylandosPalette.CyanAlpha20
+            isSelected -> Color(0x33FF4D5F)
             isFocused  -> DylandosPalette.GlassLight
             else       -> Color.Transparent
         },
@@ -170,7 +174,7 @@ private fun SidebarItem(
     // Icon / text colour
     val iconColor by animateColorAsState(
         targetValue = when {
-            isSelected -> DylandosPalette.Cyan
+            isSelected -> Color(0xFFFF6B7A)
             isFocused  -> DylandosPalette.CyanLight
             else       -> DylandosPalette.TextSecondary
         },
@@ -179,8 +183,8 @@ private fun SidebarItem(
 
     // Subtle scale pop on focus
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.1f else 1.0f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+        targetValue = if (isFocused) 1.04f else 1.0f,
+        animationSpec = tween(150),
         label = "navItemScale",
     )
 
@@ -189,7 +193,15 @@ private fun SidebarItem(
             .fillMaxWidth()
             .padding(horizontal = 12.dp)
             .height(52.dp)
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .then(
+                if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                else Modifier
+            )
+            .clickable { onClick() }
             .clip(RoundedCornerShape(12.dp))
             .background(bgColor)
             .onFocusChanged {
@@ -224,7 +236,7 @@ private fun SidebarItem(
                     .width(4.dp)
                     .height(24.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(DylandosPalette.Cyan)
+                .background(Color(0xFFFF6B7A))
             )
         }
     }
@@ -249,5 +261,6 @@ private val navItems = listOf(
     NavItem(Icons.Outlined.VideoLibrary,  Icons.Filled.VideoLibrary,  "Series",     "series"),
     NavItem(Icons.Outlined.FiberDvr,      Icons.Filled.FiberDvr,      "DVR",        "dvr"),
     NavItem(Icons.Outlined.Favorite,      Icons.Filled.Favorite,      "Favorites",  "favorites"),
+    NavItem(Icons.Outlined.PlaylistPlay,  Icons.Filled.PlaylistPlay,  "My Lists",   "custom_lists"),
     NavItem(Icons.Outlined.Search,        Icons.Filled.Search,        "Search",     "search"),
 )

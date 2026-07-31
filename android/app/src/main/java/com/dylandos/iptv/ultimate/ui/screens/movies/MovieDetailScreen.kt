@@ -3,6 +3,7 @@ package com.dylandos.iptv.ultimate.ui.screens.movies
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,17 +22,18 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
@@ -45,6 +47,7 @@ import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.dylandos.iptv.ultimate.data.model.XtreamMovie
+import com.dylandos.iptv.ultimate.ui.navigation.navigateSafe
 import com.dylandos.iptv.ultimate.ui.theme.*
 
 /**
@@ -77,14 +80,20 @@ fun MovieDetailScreen(
     viewModel: MovieDetailViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
-    val playFR   = remember { FocusRequester() }
-    val similarFR = remember { FocusRequester() }
+    val isFavorite by viewModel.isFavorite.collectAsState()
+    val playFR    = remember { FocusRequester() }
+    val backFR    = remember { FocusRequester() }   // LOW-014: programmatic focus for Back button
+    val similarFR = remember { FocusRequester() }   // HIGH-003: only attached to index-0 card
+
+    LaunchedEffect(viewModel.selectedStreamId) {
+        viewModel.loadDetails(viewModel.selectedStreamId)
+    }
 
     // Navigate to player when state fires
     LaunchedEffect(uiState.navigateToPlayer) {
         uiState.navigateToPlayer?.let { route ->
             viewModel.onNavigated()
-            navController.navigate(route)
+            navController.navigateSafe(route)
         }
     }
 
@@ -99,7 +108,7 @@ fun MovieDetailScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgBase)
+            .dylandosScreenBackground()
     ) {
         when {
             uiState.movie == null && uiState.isLoadingInfo -> {
@@ -253,8 +262,9 @@ fun MovieDetailScreen(
                                     if (!genre.isNullOrBlank()) {
                                         MetaBadge(genre)
                                     }
-                                    if (!info?.mpaaRating.isNullOrBlank()) {
-                                        MetaBadge(info!!.mpaaRating!!)
+                                    val mpaaRating = info?.mpaaRating?.takeIf { it.isNotBlank() }
+                                    if (mpaaRating != null) {
+                                        MetaBadge(mpaaRating)
                                     }
                                     val dur = info?.duration?.trim()
                                     if (!dur.isNullOrBlank()) {
@@ -303,19 +313,29 @@ fun MovieDetailScreen(
                                         label = "▶  PLAY",
                                         isPrimary = true,
                                         focusRequester = playFR,
-                                        onRight = { /* Tab to Back via focus system */ },
+                                        onRight = { runCatching { backFR.requestFocus() } },  // LOW-014
                                         onLeft  = { /* nothing at left edge */ },
                                         onClick = { viewModel.play() }
                                     )
 
-                                    // BACK button
+                                    // BACK button — LOW-014: backFR allows programmatic focus
                                     DetailActionButton(
                                         label = "↩  BACK",
                                         isPrimary = false,
-                                        focusRequester = null,
+                                        focusRequester = backFR,
                                         onLeft  = { runCatching { playFR.requestFocus() } },
                                         onRight = { /* nothing at right edge */ },
                                         onClick = { navController.popBackStack() }
+                                    )
+
+                                    // FAVORITE toggle button
+                                    DetailActionButton(
+                                        label = if (isFavorite) "★  UNFAVE" else "☆  FAVE",
+                                        isPrimary = false,
+                                        focusRequester = null,
+                                        onLeft  = { runCatching { backFR.requestFocus() } },
+                                        onRight = { /* nothing at right edge */ },
+                                        onClick = { viewModel.toggleFavorite() }
                                     )
 
                                     // Retry info load if it failed OR if server returned empty info
@@ -327,7 +347,7 @@ fun MovieDetailScreen(
                                             focusRequester = null,
                                             onLeft  = { /* nothing */ },
                                             onRight = { /* nothing */ },
-                                            onClick = { viewModel.load() }
+                                            onClick = { viewModel.loadDetails(force = true) }
                                         )
                                     }
                                 }
@@ -361,11 +381,17 @@ fun MovieDetailScreen(
                     if (uiState.similarMovies.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "Similar Titles",
+                            text = "Recommended For You",
                             color = TextPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 16.sp,
-                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
+                        )
+                        Text(
+                            text = "Ranked by franchise, category, rating and catalog quality",
+                            color = TextTertiary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 2.dp)
                         )
 
                         val railState = rememberLazyListState()
@@ -373,9 +399,12 @@ fun MovieDetailScreen(
                             state = railState,
                             contentPadding = PaddingValues(horizontal = 24.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(similarFR)
+                            modifier = Modifier.fillMaxWidth()
+                            // HIGH-003: Do NOT add focusRequester(similarFR) here.
+                            // Adding it to BOTH the container LazyRow AND the first child card
+                            // causes a duplicate FocusRequester assignment → IllegalStateException
+                            // on Compose BOM 2024.12.01+. Focus is correctly placed on the first
+                            // card via SimilarMovieCard(focusRequester = if (index == 0) similarFR).
                         ) {
                             itemsIndexed(uiState.similarMovies) { index, similar ->
                                 SimilarMovieCard(
@@ -383,7 +412,7 @@ fun MovieDetailScreen(
                                     focusRequester = if (index == 0) similarFR else null,
                                     onClick = {
                                         // Navigate to the detail screen of the similar title
-                                        navController.navigate("movie_detail/${similar.streamId}")
+                                        navController.navigateSafe("movie_detail/${similar.streamId}")
                                     }
                                 )
                             }
@@ -413,26 +442,32 @@ private fun DetailActionButton(
 
     val scale by animateFloatAsState(
         targetValue = if (isFocused) 1.06f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        animationSpec = tween(durationMillis = 120),
         label = "btnScale"
     )
 
     Box(
         modifier = Modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .clip(RoundedCornerShape(8.dp))
             .background(
                 when {
-                    isFocused && isPrimary  -> Accent
-                    isFocused               -> BgElevated
-                    isPrimary               -> Accent.copy(alpha = 0.75f)
-                    else                    -> BgSurface2
+                    isPrimary  -> Color(0xFFE50914)            // solid red PLAY
+                    isFocused  -> Color(0x26FFFFFF)            // ghost button focus fill
+                    else       -> Color(0x14FFFFFF)            // ghost button rest
                 }
             )
             .border(
                 width = if (isFocused) 2.dp else 1.dp,
-                color = if (isFocused || isPrimary) Accent else BorderDefault,
+                color = when {
+                    isPrimary -> Color(0xFFE50914)
+                    isFocused -> DylandosPalette.Cyan
+                    else      -> Color(0x33FFFFFF)
+                },
                 shape = RoundedCornerShape(8.dp)
             )
             .focusable(interactionSource = interactionSource)
@@ -451,7 +486,7 @@ private fun DetailActionButton(
     ) {
         Text(
             text = label,
-            color = if (isPrimary || isFocused) TextPrimary else TextSecondary,
+            color = if (isPrimary) Color.White else if (isFocused) TextPrimary else TextSecondary,
             fontWeight = FontWeight.Bold,
             fontSize = 13.sp
         )
@@ -483,14 +518,17 @@ private fun SimilarMovieCard(
     val isFocused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
         targetValue = if (isFocused) 1.08f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        animationSpec = tween(durationMillis = 120),
         label = "simScale"
     )
     val ctx = LocalContext.current
 
     Column(
         modifier = Modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .width(100.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {

@@ -68,8 +68,11 @@ fun SplashScreen(navController: NavController) {
     }
 
     var showSkip by remember { mutableStateOf(false) }
+    var hasNavigated by remember { mutableStateOf(false) }
 
     fun navigateToApp() {
+        if (hasNavigated) return
+        hasNavigated = true
         // Mark intro as shown so it never plays again
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(PREF_INTRO_SHOWN, true).apply()
@@ -93,6 +96,12 @@ fun SplashScreen(navController: NavController) {
     LaunchedEffect(Unit) {
         delay(1500)
         showSkip = true
+    }
+
+    // Never hold a low-end Fire TV on a decoder that is stuck buffering.
+    LaunchedEffect(Unit) {
+        delay(12_000)
+        navigateToApp()
     }
 
     DisposableEffect(Unit) {

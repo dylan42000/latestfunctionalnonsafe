@@ -64,8 +64,12 @@ class MpvEngineFactory @Inject constructor(
         writeBaseConfig()
         writeInputConfig()
         extractBundledFonts()
+        ensureDefaultSubtitleFont()
         Timber.d("MPV engine initialized. Config dir: ${mpvConfigDir.absolutePath}")
     }
+
+    /** Absolute path for libass font lookup (also used as MPV option). */
+    fun subtitleFontsDir(): String = mpvFontDir.absolutePath
 
     /**
      * Get MPV initialization options for the given profile.
@@ -91,26 +95,22 @@ class MpvEngineFactory @Inject constructor(
      */
     private fun getBaseOptions(): Map<String, String> = mapOf(
         // === Hardware Decoding ===
-        // "mediacodec-copy" tries HW decode but copies frames to system memory
-        // if direct rendering fails — most compatible mode on Android.
-        "hwdec" to "mediacodec-copy",
-
-        // Fallback codec list if HW fails
-        "hwdec-codecs" to "h264,hevc,vp8,vp9,av1,mpeg2video,mpeg4",
+        // Firestick: mediacodec-copy alone blackscreens some Netflix-style HEVC/10-bit
+        // VOD while audio still plays. "auto" lets mpv fall back; recovery cycles further.
+        "hwdec" to "auto",
+        "hwdec-codecs" to "h264,hevc,mpeg2video,mpeg4,vp8,vp9",
 
         // === Video Output ===
-        // "gpu" is the modern GPU-based renderer; "gpu-next" for compute shaders.
         "vo" to "gpu",
         "gpu-context" to "android",
+        // Required so gpu VO paints into the Android Surface from attachSurface().
+        "force-window" to "yes",
 
         // === Audio Output ===
-        // OpenSL ES is the most compatible audio output on Android.
         "ao" to "opensles,audiotrack",
 
         // === Demuxer ===
-        // 50 MB forward readahead for high-bitrate content
         "demuxer-max-bytes" to "50MiB",
-        // 25 MB backward seek buffer
         "demuxer-max-back-bytes" to "25MiB",
 
         // === Cache ===
@@ -118,13 +118,26 @@ class MpvEngineFactory @Inject constructor(
         "cache-secs" to "30",
 
         // === Subtitles ===
-        // libass for advanced ASS/SSA subtitle rendering
+        // vo=gpu + mediacodec-copy (VOD profile) is required for softsub overlays.
+        // Direct mediacodec / mediacodec_embed cannot blend libass onto the surface.
         "sub-ass" to "yes",
         "sub-auto" to "fuzzy",
-        "sub-font-size" to "42",
-        "sub-border-size" to "2",
+        // Prefer a soft-sub when the container marks one; PlayerScreen also auto-picks
+        // by preferred language because many IPTV packs omit the default flag.
+        "sid" to "auto",
+        "sub-visibility" to "yes",
+        // Force style so tiny/transparent embedded ASS styles still read on a TV.
+        "sub-ass-override" to "force",
+        "sub-font-provider" to "auto",
+        "sub-fonts-dir" to mpvFontDir.absolutePath,
+        "sub-font" to "sans-serif",
+        "sub-font-size" to "55",
+        "sub-border-size" to "3",
         "sub-shadow-offset" to "1",
         "sub-shadow-color" to "#80000000",
+        "sub-color" to "#FFFFFFFF",
+        "sub-border-color" to "#FF000000",
+        "sub-pos" to "95",
 
         // === Misc ===
         "config-dir" to mpvConfigDir.absolutePath,
@@ -132,13 +145,13 @@ class MpvEngineFactory @Inject constructor(
             File(context.getExternalFilesDir(null), "screenshots")
                 .also { it?.mkdirs() }.toString()
             ),
-        "msg-level" to "all=v",
-
-        // Keep the player alive even if video fails (e.g. audio-only streams)
-        "force-window" to "no",
+        "msg-level" to "all=warn,vd=v,vo=v,hwdec=v",
 
         // Don't pause on init failure — allows partial stream playback
         "stop-playback-on-init-failure" to "no",
+        // Prefer video track when multiple exist (some VOD packs audio-first).
+        "vid" to "auto",
+        "aid" to "auto",
     )
 
     /**
@@ -227,6 +240,9 @@ class MpvEngineFactory @Inject constructor(
 
         "hr-seek" to "yes",
 
+        // Prefer copy-mode first on Firestick; black-video recovery can switch.
+        "hwdec" to "mediacodec-copy",
+
         // Bilinear scaling is fastest on constrained devices
         "scale" to "bilinear",
         "cscale" to "bilinear",
@@ -294,16 +310,28 @@ class MpvEngineFactory @Inject constructor(
             appendLine("# Use GPU video output")
             appendLine("vo=gpu")
             appendLine("gpu-context=android")
+            appendLine("force-window=yes")
             appendLine()
-            appendLine("# Hardware decoding")
-            appendLine("hwdec=mediacodec-copy")
+            appendLine("# Hardware decoding (Firestick: auto + runtime recovery)")
+            appendLine("hwdec=auto")
+            appendLine("hwdec-codecs=h264,hevc,mpeg2video,mpeg4,vp8,vp9")
             appendLine()
             appendLine("# Audio")
             appendLine("ao=opensles,audiotrack")
             appendLine()
-            appendLine("# Subtitles")
+            appendLine("# Subtitles (softsubs need fonts + copy-mode hwdec under vo=gpu)")
             appendLine("sub-ass=yes")
             appendLine("sub-auto=fuzzy")
+            appendLine("sid=auto")
+            appendLine("sub-visibility=yes")
+            appendLine("sub-ass-override=force")
+            appendLine("sub-fonts-dir=${mpvFontDir.absolutePath}")
+            appendLine("sub-font=sans-serif")
+            appendLine("sub-font-size=55")
+            appendLine("sub-border-size=3")
+            appendLine("sub-color=#FFFFFFFF")
+            appendLine("sub-border-color=#FF000000")
+            appendLine("sub-pos=95")
             appendLine()
             appendLine("# OSD")
             appendLine("osd-level=1")
@@ -347,6 +375,48 @@ class MpvEngineFactory @Inject constructor(
             }
         } catch (e: Exception) {
             Timber.w(e, "Could not extract bundled fonts (no fonts/ in assets — this is OK)")
+        }
+    }
+
+    /**
+     * libass needs at least one TTF or text softsubs render as invisible blanks.
+     * Prefer assets; otherwise seed from a Fire OS / Android system font into
+     * both `fonts/` and classic `subfont.ttf` under the mpv config dir.
+     */
+    private fun ensureDefaultSubtitleFont() {
+        val subfont = File(mpvConfigDir, "subfont.ttf")
+        val fontsCopy = File(mpvFontDir, "subfont.ttf")
+        if (subfont.exists() && subfont.length() > 1024L &&
+            fontsCopy.exists() && fontsCopy.length() > 1024L
+        ) {
+            return
+        }
+        val systemCandidates = listOf(
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/Roboto.ttf",
+            "/system/fonts/NotoSans-Regular.ttf",
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/DroidSans.ttf",
+            "/system/fonts/DroidSansFallback.ttf",
+            "/system/fonts/ComingSoon.ttf",
+        )
+        val source = systemCandidates
+            .map(::File)
+            .firstOrNull { it.exists() && it.length() > 1024L }
+        if (source == null) {
+            Timber.w("No system subtitle font found — text softsubs may be blank")
+            return
+        }
+        runCatching {
+            if (!subfont.exists() || subfont.length() < 1024L) {
+                source.copyTo(subfont, overwrite = true)
+            }
+            if (!fontsCopy.exists() || fontsCopy.length() < 1024L) {
+                source.copyTo(fontsCopy, overwrite = true)
+            }
+            Timber.i("Seeded MPV subtitle font from ${source.absolutePath}")
+        }.onFailure {
+            Timber.w(it, "Failed to seed MPV subtitle font")
         }
     }
 }

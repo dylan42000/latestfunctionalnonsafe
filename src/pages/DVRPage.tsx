@@ -74,6 +74,14 @@ const ScheduledTab: React.FC<{ channels: XtreamChannel[] }> = ({ channels }) => 
   const [startAt, setStartAt] = useState('');
   const [durationMin, setDurationMin] = useState(60);
   const [adding, setAdding] = useState(false);
+  const [scheduleError, setScheduleError] = useState('');
+  const [conflictDialog, setConflictDialog] = useState<{
+    draft: any;
+    conflicting: any[];
+  } | null>(null);
+  const [keyword, setKeyword] = useState('');
+  const [seriesKeyword, setSeriesKeyword] = useState('');
+  const [recordingType, setRecordingType] = useState<'once' | 'series' | 'keyword'>('once');
 
   const reload = useCallback(async () => {
     const { dvrScheduler } = await import('../services/dvrScheduler');
@@ -82,16 +90,15 @@ const ScheduledTab: React.FC<{ channels: XtreamChannel[] }> = ({ channels }) => 
 
   useEffect(() => { void reload(); }, [reload]);
 
-  const handleSchedule = async () => {
-    if (!channelId || !title || !startAt) return;
+  const buildDraft = async () => {
+    if (!channelId || !title || !startAt) return null;
     const ch = channels.find(c => c.stream_id === Number(channelId));
-    if (!ch) return;
-    const { dvrScheduler } = await import('../services/dvrScheduler');
+    if (!ch) return null;
     const { xtreamApi } = await import('../services/xtreamApi');
     const streamUrl = xtreamApi.getLiveStreamUrl(ch.stream_id, 'ts');
     const startTime = new Date(startAt).getTime();
     const endTime = startTime + durationMin * 60 * 1000;
-    dvrScheduler.schedule({
+    return {
       id: `sched_${Date.now()}`,
       channelId: String(ch.stream_id),
       channelName: ch.name,
@@ -101,20 +108,68 @@ const ScheduledTab: React.FC<{ channels: XtreamChannel[] }> = ({ channels }) => 
       endTimeMs: endTime,
       preBufferSecs: 120,
       postBufferSecs: 120,
-      recordingType: 'once',
-      seriesKeyword: '',
-      skipDuplicates: false,
-      keyword: '',
-      keywordChannelIds: [],
+      recordingType,
+      seriesKeyword: recordingType === 'series' ? (seriesKeyword || title) : '',
+      skipDuplicates: recordingType !== 'once',
+      keyword: recordingType === 'keyword' ? (keyword || title) : '',
+      keywordChannelIds: recordingType === 'keyword' ? [String(ch.stream_id)] : [],
       priority: 5,
-      conflictAction: 'skip',
-      status: 'pending',
+      conflictAction: 'skip' as const,
+      status: 'pending' as const,
       createdAt: Date.now(),
-    } as any);
+    };
+  };
+
+  const handleSchedule = async () => {
+    setScheduleError('');
+    const draft = await buildDraft();
+    if (!draft) {
+      setScheduleError('Channel, title, and start time are required');
+      return;
+    }
+    const { dvrScheduler } = await import('../services/dvrScheduler');
+    const result = dvrScheduler.schedule(draft);
+    if (result.type === 'past') {
+      setScheduleError(result.reason);
+      return;
+    }
+    if (result.type === 'conflict') {
+      setConflictDialog({ draft, conflicting: result.conflicting });
+      return;
+    }
     setAdding(false);
     setTitle('');
     setStartAt('');
     setDurationMin(60);
+    setKeyword('');
+    setSeriesKeyword('');
+    setRecordingType('once');
+    await reload();
+  };
+
+  const resolveConflict = async (mode: 'cancel' | 'force' | 'lower') => {
+    if (!conflictDialog) return;
+    if (mode === 'cancel') {
+      setConflictDialog(null);
+      return;
+    }
+    const { dvrScheduler } = await import('../services/dvrScheduler');
+    const result = dvrScheduler.scheduleForce(
+      conflictDialog.draft,
+      mode === 'lower' ? 'stop-lower-priority' : 'cancel-conflicts'
+    );
+    setConflictDialog(null);
+    if (result.type === 'conflict') {
+      setScheduleError('Higher-priority conflicts remain — raise priority or cancel them manually');
+      return;
+    }
+    if (result.type === 'past') {
+      setScheduleError(result.reason);
+      return;
+    }
+    setAdding(false);
+    setTitle('');
+    setStartAt('');
     await reload();
   };
 
@@ -137,9 +192,71 @@ const ScheduledTab: React.FC<{ channels: XtreamChannel[] }> = ({ channels }) => 
         </button>
       </div>
 
+      {scheduleError && (
+        <div className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">
+          <AlertCircle size={16} />
+          <span>{scheduleError}</span>
+        </div>
+      )}
+
+      {conflictDialog && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 space-y-3">
+          <p className="text-amber-200 text-sm font-semibold flex items-center gap-2">
+            <AlertCircle size={16} /> Scheduling conflict
+          </p>
+          <p className="text-white/50 text-xs">
+            Overlaps with {conflictDialog.conflicting.length} existing recording
+            {conflictDialog.conflicting.length !== 1 ? 's' : ''}:
+          </p>
+          <ul className="space-y-1">
+            {conflictDialog.conflicting.map((c: any) => (
+              <li key={c.id} className="text-white/70 text-xs">
+                {c.programTitle} · {c.channelName} · {new Date(c.startTimeMs).toLocaleString()}
+                <span className="text-white/30"> (priority {c.priority})</span>
+              </li>
+            ))}
+          </ul>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => void resolveConflict('force')}
+              className="px-3 py-1.5 bg-amber-500 text-black text-xs font-semibold rounded-lg hover:bg-amber-400"
+            >
+              Cancel conflicts &amp; schedule
+            </button>
+            <button
+              onClick={() => void resolveConflict('lower')}
+              className="px-3 py-1.5 bg-white/10 text-white/80 text-xs rounded-lg hover:bg-white/15"
+            >
+              Stop lower-priority only
+            </button>
+            <button
+              onClick={() => void resolveConflict('cancel')}
+              className="px-3 py-1.5 text-white/40 text-xs hover:text-white/70"
+            >
+              Keep existing
+            </button>
+          </div>
+        </div>
+      )}
+
       {adding && (
         <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 space-y-3">
           <p className="text-white/60 text-xs font-semibold uppercase tracking-wider">New Scheduled Recording</p>
+          <div className="flex gap-2">
+            {(['once', 'series', 'keyword'] as const).map(t => (
+              <button
+                key={t}
+                onClick={() => setRecordingType(t)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] capitalize transition-colors ${
+                  recordingType === t
+                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                    : 'text-white/40 border border-white/10 hover:text-white/70'
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
           <select
             value={channelId}
             onChange={e => setChannelId(Number(e.target.value))}
@@ -158,6 +275,26 @@ const ScheduledTab: React.FC<{ channels: XtreamChannel[] }> = ({ channels }) => 
             className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white text-sm
               placeholder-white/20 focus:outline-none"
           />
+          {recordingType === 'series' && (
+            <input
+              type="text"
+              value={seriesKeyword}
+              onChange={e => setSeriesKeyword(e.target.value)}
+              placeholder="Series match keyword (defaults to title)"
+              className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white text-sm
+                placeholder-white/20 focus:outline-none"
+            />
+          )}
+          {recordingType === 'keyword' && (
+            <input
+              type="text"
+              value={keyword}
+              onChange={e => setKeyword(e.target.value)}
+              placeholder="Auto-record keyword across EPG"
+              className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white text-sm
+                placeholder-white/20 focus:outline-none"
+            />
+          )}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <p className="text-white/40 text-[10px] mb-1">Start time</p>
@@ -182,7 +319,7 @@ const ScheduledTab: React.FC<{ channels: XtreamChannel[] }> = ({ channels }) => 
           </div>
           <div className="flex gap-2">
             <button
-              onClick={handleSchedule}
+              onClick={() => void handleSchedule()}
               className="px-4 py-2 bg-cyan-500 text-black text-sm font-semibold rounded-xl hover:bg-cyan-400 transition-colors"
             >
               Schedule
@@ -199,32 +336,51 @@ const ScheduledTab: React.FC<{ channels: XtreamChannel[] }> = ({ channels }) => 
 
       {scheduled.length === 0 && !adding ? (
         <div className="text-center py-12 text-white/30 text-sm">
-          No scheduled recordings. Click "Schedule New" to add one.
+          No scheduled recordings. Click &quot;Schedule New&quot; to add one.
         </div>
       ) : (
         <div className="space-y-2">
-          {scheduled.map(rec => (
-            <div key={rec.id}
-              className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 flex items-center gap-3">
-              <div className="w-9 h-9 rounded-lg bg-cyan-500/10 flex items-center justify-center shrink-0">
-                <Clock size={16} className="text-cyan-400" />
+          {scheduled.map(rec => {
+            const overlaps = scheduled.filter(
+              (o: any) =>
+                o.id !== rec.id &&
+                o.startTimeMs < rec.endTimeMs &&
+                rec.startTimeMs < o.endTimeMs
+            );
+            return (
+              <div key={rec.id}
+                className={`rounded-xl border p-3 flex items-center gap-3 ${
+                  overlaps.length > 0
+                    ? 'border-amber-500/30 bg-amber-500/5'
+                    : 'border-white/[0.08] bg-white/[0.02]'
+                }`}>
+                <div className="w-9 h-9 rounded-lg bg-cyan-500/10 flex items-center justify-center shrink-0">
+                  <Clock size={16} className="text-cyan-400" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-white/85 text-sm font-medium truncate">{rec.programTitle}</p>
+                  <p className="text-white/40 text-xs">{rec.channelName}
+                    {rec.recordingType && rec.recordingType !== 'once' ? ` · ${rec.recordingType}` : ''}
+                  </p>
+                  <p className="text-white/25 text-[11px] mt-0.5">
+                    {new Date(rec.startTimeMs).toLocaleString()} · {Math.round((rec.endTimeMs - rec.startTimeMs) / 60000)} min
+                  </p>
+                  {overlaps.length > 0 && (
+                    <p className="text-amber-300/80 text-[11px] mt-0.5">
+                      Conflicts with {overlaps.length} other schedule{overlaps.length !== 1 ? 's' : ''}
+                    </p>
+                  )}
+                </div>
+                <button
+                  onClick={() => handleCancel(rec.id)}
+                  className="p-2 rounded-lg text-red-300/60 hover:text-red-300 hover:bg-red-500/10 transition-colors"
+                  title="Cancel recording"
+                >
+                  <Trash2 size={14} />
+                </button>
               </div>
-              <div className="flex-1 min-w-0">
-                <p className="text-white/85 text-sm font-medium truncate">{rec.programTitle}</p>
-                <p className="text-white/40 text-xs">{rec.channelName}</p>
-                <p className="text-white/25 text-[11px] mt-0.5">
-                  {new Date(rec.startTimeMs).toLocaleString()} · {Math.round((rec.endTimeMs - rec.startTimeMs) / 60000)} min
-                </p>
-              </div>
-              <button
-                onClick={() => handleCancel(rec.id)}
-                className="p-2 rounded-lg text-red-300/60 hover:text-red-300 hover:bg-red-500/10 transition-colors"
-                title="Cancel recording"
-              >
-                <Trash2 size={14} />
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -247,10 +403,12 @@ export const DVRPage: React.FC<DVRPageProps> = ({
   const [programTitle, setProgramTitle] = useState('');
   const [durationMinutes, setDurationMinutes] = useState<number>(60);
   const [useDurationLimit, setUseDurationLimit] = useState(false);
+  const [outputDirInput, setOutputDirInput] = useState('');
   // Searchable channel picker — avoids rendering 10k+ <option> nodes that freeze Chromium
   const [channelSearch, setChannelSearch] = useState('');
   const [showChannelList, setShowChannelList] = useState(false);
   const channelPickerRef = useRef<HTMLDivElement>(null);
+  const lastStatusOutputDirRef = useRef('');
 
   const refreshStatus = useCallback(async () => {
     const result = await window.electronAPI?.invoke?.('dvr:status');
@@ -301,6 +459,15 @@ export const DVRPage: React.FC<DVRPageProps> = ({
       window.electronAPI?.off?.('dvr:completed', onCompleted);
     };
   }, [refreshActive, refreshAll, refreshLibrary, refreshStatus]);
+
+  useEffect(() => {
+    if (!status?.outputDir || status.outputDir === lastStatusOutputDirRef.current) {
+      return;
+    }
+
+    lastStatusOutputDirRef.current = status.outputDir;
+    setOutputDirInput(status.outputDir);
+  }, [status?.outputDir]);
 
   const channelOptions = useMemo(
     () => channels.filter(ch => !!ch.stream_id && !!ch.name),
@@ -374,10 +541,34 @@ export const DVRPage: React.FC<DVRPageProps> = ({
     await refreshLibrary();
   }, [refreshLibrary]);
 
+  const applyOutputDir = useCallback(async () => {
+    const nextOutputDir = outputDirInput.trim();
+    if (!nextOutputDir) {
+      setError('Enter a recording folder path first');
+      return;
+    }
+
+    setError('');
+    const result = await window.electronAPI?.invoke?.('dvr:set-output-dir', nextOutputDir);
+    if (!result?.success) {
+      setError(result?.error || 'Failed to set recording folder');
+      return;
+    }
+
+    setStatus(prev => prev ? { ...prev, outputDir: result.outputDir || nextOutputDir } : prev);
+    await refreshStatus();
+  }, [outputDirInput, refreshStatus]);
+
   const openRecordingLocation = useCallback(async (outputPath: string) => {
     const folderPath = outputPath.replace(/[\\/][^\\/]+$/, '');
     await window.electronAPI?.invoke?.('shell:open-path', folderPath || outputPath);
   }, []);
+
+  const openOutputDir = useCallback(async () => {
+    const dir = status?.outputDir || outputDirInput.trim();
+    if (!dir) return;
+    await window.electronAPI?.invoke?.('shell:open-path', dir);
+  }, [outputDirInput, status?.outputDir]);
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
@@ -425,12 +616,38 @@ export const DVRPage: React.FC<DVRPageProps> = ({
         </button>
       </div>
 
-      <div className="px-4 py-3 border-b border-white/[0.06] grid grid-cols-1 lg:grid-cols-3 gap-3">
-        <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 flex items-center gap-3">
-          <HardDrive size={16} className="text-cyan-300" />
-          <div className="min-w-0">
-            <p className="text-white/80 text-xs">Output Directory</p>
-            <p className="text-white/40 text-[11px] truncate">{status?.outputDir || 'Loading...'}</p>
+      <div className="px-4 py-3 border-b border-white/[0.06] grid grid-cols-1 lg:grid-cols-4 gap-3">
+        <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 lg:col-span-2">
+          <div className="flex items-center gap-2 mb-2">
+            <HardDrive size={16} className="text-cyan-300" />
+            <div className="min-w-0">
+              <p className="text-white/80 text-xs">Recording Folder</p>
+              <p className="text-white/35 text-[11px]">Use your USB/media drive path here.</p>
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={outputDirInput}
+              onChange={(e) => setOutputDirInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void applyOutputDir();
+              }}
+              placeholder={status?.outputDir || 'Example: E:\\DYLANDOS DVR'}
+              className="min-w-0 flex-1 bg-white/[0.04] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-white placeholder:text-white/25"
+            />
+            <button
+              onClick={() => void applyOutputDir()}
+              className="px-3 py-2 rounded-lg bg-cyan-500/15 border border-cyan-500/25 text-cyan-200 text-xs font-semibold hover:bg-cyan-500/25 transition-colors"
+            >
+              Use Folder
+            </button>
+            <button
+              onClick={() => void openOutputDir()}
+              className="p-2 rounded-lg text-white/55 hover:text-white hover:bg-white/[0.06] transition-colors"
+              title="Open recording folder"
+            >
+              <FolderOpen size={14} />
+            </button>
           </div>
         </div>
 

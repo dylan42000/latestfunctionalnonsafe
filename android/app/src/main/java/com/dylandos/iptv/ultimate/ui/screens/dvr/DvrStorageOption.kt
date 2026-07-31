@@ -60,3 +60,10 @@ sealed class DvrStorageOption {
      */
     data object NetworkSmb : DvrStorageOption()
 }
+
+fun DvrStorageOption.persistedStorageValue(): String? = when (this) {
+    is DvrStorageOption.AppPrivateExternal -> path.absolutePath
+    is DvrStorageOption.AppPrivateInternal -> path.absolutePath
+    is DvrStorageOption.SafPicked -> treeUri.toString()
+    is DvrStorageOption.NetworkSmb -> null
+}

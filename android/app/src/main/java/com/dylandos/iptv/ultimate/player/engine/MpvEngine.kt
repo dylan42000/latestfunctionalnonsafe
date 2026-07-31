@@ -74,7 +74,20 @@ class MpvEngine @Inject constructor(
                     MpvEngineFactory.PlaybackProfile.VOD_HIGH_QUALITY
             }
 
-            mpvWrapper.initialize(profile)
+            val ok = mpvWrapper.initialize(profile)
+            if (!ok) {
+                Timber.e("MPV initialization returned false")
+                _playbackState.update {
+                    it.copy(
+                        phase = PlaybackPhase.ERROR,
+                        error = EngineError(
+                            ErrorCode.INITIALIZATION_FAILED,
+                            mpvWrapper.playbackState.value.error ?: "MPV init failed"
+                        )
+                    )
+                }
+                return false
+            }
             startStateCollection()
             isInitialized = true
             Timber.d("MPV engine initialized with profile: $profile")

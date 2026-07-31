@@ -196,6 +196,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (!video) return;
 
       destroyHls();
+      setSubtitleTracks([]);
+      setActiveSubtitleId(-1);
+      setShowSubtitleMenu(false);
+      Array.from(video.textTracks).forEach(track => {
+        track.mode = 'disabled';
+      });
       setPlayerState((prev) => ({
         ...prev,
         isLoading: true,
@@ -228,8 +234,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
         hls.loadSource(url);
         hls.attachMedia(video);
+        hls.subtitleDisplay = false;
+        hls.subtitleTrack = -1;
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          hls.subtitleDisplay = false;
+          hls.subtitleTrack = -1;
           // Force unmute before play — overrides any stale DOM muted attribute
           // and any stale settings.muted value captured by this closure.
           // Chromium autoplay policy may silently mute; this DOM assertion wins.
@@ -565,12 +575,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   useEffect(() => {
     const root = containerRef.current ?? document.documentElement;
+    const video = videoRef.current;
     root.style.setProperty('--subtitle-font-size', `${settings.subtitleFontSize}px`);
     root.style.setProperty('--subtitle-color', settings.subtitleFontColor);
     const subBg = settings.subtitleBackgroundOpacity ?? 0.6;
     root.style.setProperty('--subtitle-bg', `rgba(0,0,0,${subBg})`);
     const ow = settings.subtitleOutlineWidth;
     root.style.setProperty('--subtitle-outline', `${ow}px ${ow}px ${ow * 2}px rgba(0,0,0,0.8)`);
+    video?.style.setProperty('--subtitle-font-size', `${settings.subtitleFontSize}px`);
+    video?.style.setProperty('--subtitle-color', settings.subtitleFontColor);
+    video?.style.setProperty('--subtitle-bg', `rgba(0,0,0,${subBg})`);
+    video?.style.setProperty('--subtitle-outline', `${ow}px ${ow}px ${ow * 2}px rgba(0,0,0,0.8)`);
   }, [settings.subtitleFontSize, settings.subtitleFontColor, settings.subtitleOutlineWidth, settings.subtitleBackgroundOpacity]);
 
   // ── Detect embedded subtitle tracks from HLS ──────────────────────────
@@ -631,6 +646,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     const checkTracks = () => {
       const textTracks = Array.from(video.textTracks);
+      textTracks.forEach((t, i) => {
+        t.mode = i === activeSubtitleId && activeSubtitleId >= 0 ? 'showing' : 'disabled';
+      });
       if (textTracks.length > 0 && subtitleTracks.length === 0) {
         const tracks = textTracks.map((t, i) => ({
           id: i,
@@ -643,7 +661,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     video.textTracks.addEventListener('addtrack', checkTracks);
     return () => video.textTracks.removeEventListener('addtrack', checkTracks);
-  }, [streamUrl, subtitleTracks.length]);
+  }, [streamUrl, subtitleTracks.length, activeSubtitleId]);
 
   // ── Toggle subtitle track ─────────────────────────────────────────────
 

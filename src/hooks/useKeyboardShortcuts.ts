@@ -23,9 +23,11 @@ export interface ShortcutHandlers {
   volumeMax: () => void;
   nextChannel: () => void;
   prevChannel: () => void;
+  lastChannel?: () => void;
   onDigit: (d: string) => void;
   fullscreen: () => void;
   pip: () => void;
+  toggleMultiview?: () => void;
   toggleEpg: () => void;
   toggleSidebar: () => void;
   openSearch: () => void;
@@ -120,9 +122,23 @@ export const useKeyboardShortcuts = (
           return;
 
         case 'KeyM':
+          if (ctrl) {
+            h.toggleMultiview?.();
+            e.preventDefault();
+            return;
+          }
           h.mute();
           e.preventDefault();
           return;
+
+        case 'Comma':
+        case 'Backspace':
+          if (!ctrl && !shift) {
+            h.lastChannel?.();
+            e.preventDefault();
+            return;
+          }
+          break;
 
         case 'PageUp':
           h.prevChannel();
@@ -219,8 +235,10 @@ export const useKeyboardShortcuts = (
       { key: 'M', description: 'Mute toggle', category: 'volume' as const },
       { key: 'Page Up / Down', description: 'Prev / Next channel', category: 'navigation' as const },
       { key: '0–9', description: 'Channel number (1.5s timeout)', category: 'navigation' as const },
+      { key: ', / Backspace', description: 'Last channel', category: 'navigation' as const },
       { key: 'F', description: 'Toggle fullscreen', category: 'view' as const },
       { key: 'P', description: 'Toggle Picture-in-Picture', category: 'view' as const },
+      { key: 'Ctrl + M', description: 'Multi-View', category: 'view' as const },
       { key: 'G', description: 'Toggle EPG Guide', category: 'view' as const },
       { key: 'B', description: 'Toggle sidebar', category: 'view' as const },
       { key: 'Ctrl + F', description: 'Search', category: 'app' as const },

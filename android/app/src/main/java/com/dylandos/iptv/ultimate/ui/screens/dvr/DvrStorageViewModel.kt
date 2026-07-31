@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -100,6 +99,7 @@ class DvrStorageViewModel @Inject constructor(
                 Timber.d("DvrStorageViewModel: ${opts.size} storage options found")
                 StorageDetector.debugLogVolumes(context)
                 _options.value = opts
+                autoSelectBestStorage(opts)
             } finally {
                 _isScanning.value = false
             }
@@ -114,19 +114,60 @@ class DvrStorageViewModel @Inject constructor(
      */
     fun selectOption(option: DvrStorageOption) {
         _selectedOption.value = option
-        val persistValue: String? = when (option) {
-            is DvrStorageOption.AppPrivateExternal -> option.path.absolutePath
-            is DvrStorageOption.AppPrivateInternal -> option.path.absolutePath
-            is DvrStorageOption.SafPicked          -> option.treeUri.toString()
-            is DvrStorageOption.NetworkSmb         -> null   // not yet implemented
+        persistOption(option, "user")
+    }
+
+    private fun autoSelectBestStorage(options: List<DvrStorageOption>) {
+        val current = getPersistedStorageValue()
+        val currentOption = options.firstOrNull { it.persistedStorageValue() == current }
+
+        // Always reflect the persisted selection in the UI when it is still mounted.
+        // Do not silently override a user-chosen internal path just because USB is present.
+        if (currentOption != null) {
+            _selectedOption.value = currentOption
+            return
         }
+
+        val preferredUsb = options
+            .filterIsInstance<DvrStorageOption.AppPrivateExternal>()
+            .firstOrNull { it.isOtg && it.freeSpaceBytes > 0L }
+        val preferredAny = preferredUsb
+            ?: options.filterIsInstance<DvrStorageOption.AppPrivateExternal>().firstOrNull { it.freeSpaceBytes > 0L }
+            ?: options.filterIsInstance<DvrStorageOption.AppPrivateInternal>().firstOrNull()
+
+        // Rematch: persisted USB path changed after remount (new UUID path) — keep OTG
+        // selected in the UI and rewrite the preference so DVR home shows external stats.
+        if (!current.isNullOrBlank() && current.startsWith("/") && preferredUsb != null) {
+            val lookedRemovable = runCatching {
+                StorageDetector.isProbablyRemovablePath(java.io.File(current))
+            }.getOrDefault(false)
+            if (lookedRemovable || current.contains("/Android/data/", ignoreCase = true)) {
+                _selectedOption.value = preferredUsb
+                persistOption(preferredUsb, "rematch-usb")
+                return
+            }
+        }
+
+        if (preferredAny != null) {
+            _selectedOption.value = preferredAny
+        }
+
+        // First-run / empty preference only: auto-pick USB when mounted, else best available.
+        if (current.isNullOrBlank() && preferredAny != null) {
+            val source = if (preferredUsb != null) "auto-usb" else "auto-default"
+            persistOption(preferredAny, source)
+        }
+    }
+
+    private fun persistOption(option: DvrStorageOption, source: String) {
+        val persistValue = option.persistedStorageValue()
         if (persistValue != null) {
             viewModelScope.launch {
                 try {
                     context.dataStore.edit { prefs ->
                         prefs[DVR_STORAGE_PATH_KEY] = persistValue
                     }
-                    Timber.i("DvrStorageViewModel: storage path persisted → $persistValue")
+                    Timber.i("DvrStorageViewModel: storage path persisted ($source) → $persistValue")
                 } catch (e: Exception) {
                     Timber.w(e, "DvrStorageViewModel: failed to persist storage path")
                 }
@@ -152,14 +193,20 @@ class DvrStorageViewModel @Inject constructor(
         scanStorage()
     }
 
-    private fun getPersistedSafUri(): android.net.Uri? {
-        // Reading from DataStore synchronously via runBlocking is acceptable here since
-        // we're already on Dispatchers.IO inside scanStorage().
+    private fun getPersistedStorageValue(): String? {
         return try {
             val prefs = kotlinx.coroutines.runBlocking {
                 context.dataStore.data.first()
             }
-            val raw = prefs[DVR_STORAGE_PATH_KEY] ?: return null
+            prefs[DVR_STORAGE_PATH_KEY]
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun getPersistedSafUri(): android.net.Uri? {
+        return try {
+            val raw = getPersistedStorageValue() ?: return null
             // Only return as SAF if it looks like a content:// URI
             if (raw.startsWith("content://")) android.net.Uri.parse(raw) else null
         } catch (e: Exception) {

@@ -1,12 +1,13 @@
 import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
 import {
-  Play, Clock, Heart, Tv, Film, Layout, Search, Radio,
+  Play, Heart, Tv, Film, Layout, Search, Radio,
   Star, ChevronRight, Sparkles, Info, Zap,
 } from 'lucide-react';
 import { XtreamChannel, XtreamMovie, XtreamSeries, WatchProgress } from '../types/xtream';
 import { EPGData } from '../types/epg';
 import { useLogoUrl } from '../services/logoCache';
 import { getNowPlaying } from '../services/xmltvEpg';
+import { resolveCachedByIds } from '../services/catalogCache';
 
 interface HomePageProps {
   recentlyWatched: WatchProgress[];
@@ -15,6 +16,7 @@ interface HomePageProps {
   series: XtreamSeries[];
   favorites: string[];
   epgData?: EPGData | null;
+  profileId?: string | null;
   onPlayChannel: (channel: XtreamChannel) => void;
   onPlayMovie: (movie: XtreamMovie) => void;
   onNavigate: (page: 'live' | 'movies' | 'series' | 'search' | 'favorites') => void;
@@ -192,7 +194,7 @@ const HeroBanner: React.FC<{
       <div className="absolute bottom-0 left-0 px-8 pb-6 max-w-2xl">
         <div className="flex items-center gap-2 mb-2">
           <span className="px-2 py-0.5 bg-cyan-500 text-black text-[9px] font-bold uppercase tracking-wide rounded">
-            Featured
+            App Mode
           </span>
           {movie.rating_5based && (
             <div className="flex items-center gap-1">
@@ -240,11 +242,25 @@ export const HomePage: React.FC<HomePageProps> = ({
   series,
   favorites,
   epgData,
+  profileId,
   onPlayChannel,
   onPlayMovie,
   onNavigate,
 }) => {
   const greeting = useMemo(getGreeting, []);
+  const [cachedFavChannels, setCachedFavChannels] = useState<XtreamChannel[]>([]);
+
+  useEffect(() => {
+    if (!profileId || favorites.length === 0) {
+      setCachedFavChannels([]);
+      return;
+    }
+    let cancelled = false;
+    void resolveCachedByIds(profileId, favorites).then(resolved => {
+      if (!cancelled) setCachedFavChannels(resolved.channels);
+    });
+    return () => { cancelled = true; };
+  }, [profileId, favorites]);
 
   const continueWatching = useMemo(() =>
     recentlyWatched
@@ -279,10 +295,18 @@ export const HomePage: React.FC<HomePageProps> = ({
     [movies]
   );
 
-  const favoriteChannels = useMemo(() =>
-    channels.filter(c => favorites.includes(String(c.stream_id))).slice(0, 15),
-    [channels, favorites]
-  );
+  const favoriteChannels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: XtreamChannel[] = [];
+    for (const c of [...channels, ...cachedFavChannels]) {
+      const id = String(c.stream_id);
+      if (!favorites.includes(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(c);
+      if (out.length >= 15) break;
+    }
+    return out;
+  }, [channels, cachedFavChannels, favorites]);
 
   const liveNow = useMemo(() => {
     if (!epgData || channels.length === 0) return channels.slice(0, 15);
@@ -324,9 +348,9 @@ export const HomePage: React.FC<HomePageProps> = ({
       </div>
 
       <div className="py-6 space-y-8">
-        {/* Continue Watching */}
+        {/* Play Next — Sparkle-style resume rail */}
         {continueWatching.length > 0 && (
-          <ContentRow title="Continue Watching" icon={<Clock size={15} />}>
+          <ContentRow title="Play Next" icon={<Zap size={15} />}>
             {continueWatching.map((w, i) => {
               const ch = channels.find(c => String(c.stream_id) === w.streamId);
               const mv = movies.find(m => String(m.stream_id) === w.streamId);

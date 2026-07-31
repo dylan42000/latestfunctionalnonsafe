@@ -1,7 +1,9 @@
 package com.dylandos.iptv.ultimate.data.network
 
 import android.util.Base64
+import com.dylandos.iptv.ultimate.data.db.dao.HiddenCategoryDao
 import com.dylandos.iptv.ultimate.data.db.entity.EpgProgramEntity
+import com.dylandos.iptv.ultimate.data.db.entity.HiddenCategoryEntity
 import com.dylandos.iptv.ultimate.data.model.*
 import com.google.gson.Gson
 import kotlinx.coroutines.Dispatchers
@@ -9,12 +11,45 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import timber.log.Timber
+import java.io.BufferedInputStream
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.zip.GZIPInputStream
 import javax.inject.Inject
 import javax.inject.Singleton
+
+data class PendingSeriesPlaybackContext(
+    val episodeId: String,
+    val seriesId: Int,
+    val seriesName: String,
+    val seasonNumber: Int,
+    val episodeNumber: Int,
+    val episodeTitle: String
+)
+
+object CategoryContentType {
+    const val LIVE = "live"
+    const val MOVIES = "vod"
+    const val SERIES = "series"
+}
 
 /**
  * DYLANDOS IPTV - Xtream Repository
@@ -25,7 +60,10 @@ import javax.inject.Singleton
 @Singleton
 class XtreamRepository @Inject constructor(
     private val okHttpClient: OkHttpClient,
-    private val gson: Gson
+    private val gson: Gson,
+    private val hiddenCategoryDao: HiddenCategoryDao,
+    private val channelDao: com.dylandos.iptv.ultimate.data.db.dao.ChannelDao,
+    private val epgProgramDao: com.dylandos.iptv.ultimate.data.db.dao.EpgProgramDao
 ) {
     var serverUrl: String = ""
         private set
@@ -35,6 +73,31 @@ class XtreamRepository @Inject constructor(
         private set
     var isConnected: Boolean = false
         private set
+    /**
+     * Provider panel timezone from `server_info.timezone` (e.g. "America/New_York").
+     * Used for offset-less XMLTV and short-EPG wall-clock reconciliation — never the
+     * Fire TV device zone, which was shifting guide times on Firestick.
+     */
+    @Volatile var providerTimezoneId: String? = null
+        private set
+    private val activeProviderKey = MutableStateFlow("")
+    /** Stable, credential-free identity for provider-scoped local features. */
+    val currentProviderKey: String get() = activeProviderKey.value
+
+    /** Resolved provider zone; UTC when unknown (safer than device-local for IPTV). */
+    fun providerTimeZone(): TimeZone {
+        val raw = providerTimezoneId?.trim().orEmpty()
+        if (raw.isEmpty()) return TimeZone.getTimeZone("UTC")
+        val zone = TimeZone.getTimeZone(raw)
+        // Unknown IDs fall back to GMT in Java — treat that as failure when raw wasn't GMT/UTC.
+        if (zone.id == "GMT" && !raw.equals("GMT", ignoreCase = true) &&
+            !raw.equals("UTC", ignoreCase = true)
+        ) {
+            Timber.w("Unknown provider timezone '$raw' — using UTC")
+            return TimeZone.getTimeZone("UTC")
+        }
+        return zone
+    }
 
     // ── Channel zapping state (set by LiveTvScreen/GuideScreen on channel play) ──
     var liveChannelList: List<XtreamChannel> = emptyList()
@@ -44,14 +107,69 @@ class XtreamRepository @Inject constructor(
     // PlayerViewModel reads + clears this in loadStream() to display the correct
     // human-readable title instead of the numeric stream ID.
     @Volatile var pendingStreamTitle: String? = null
+    @Volatile var pendingSeriesPlaybackContext: PendingSeriesPlaybackContext? = null
+
+    // ── Pending series detail open — set by SearchScreen before navigating to ──
+    // SeriesScreen. SeriesViewModel reads + clears this after data loads so the
+    // detail popup for the tapped search result auto-opens.
+    @Volatile var pendingOpenSeriesId: Int? = null
+    /** Full search-result series when available — avoids needing the full catalog in RAM. */
+    @Volatile var pendingOpenSeries: XtreamSeries? = null
+
+    /**
+     * Movie stashed just before navigating to MovieDetail — required because
+     * per-category VOD loading no longer keeps the full catalog in [vodStreamsCache].
+     */
+    @Volatile var pendingOpenMovie: XtreamMovie? = null
+
+    /** Soft index of recently seen movies (category pages, home, search). */
+    private val rememberedMovies = object : LinkedHashMap<Int, XtreamMovie>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, XtreamMovie>?): Boolean =
+            size > 2_500
+    }
+
+    /** Soft index of recently seen series (category pages, home, search). */
+    private val rememberedSeries = object : LinkedHashMap<Int, XtreamSeries>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, XtreamSeries>?): Boolean =
+            size > 2_500
+    }
+
+    fun rememberMovies(movies: Collection<XtreamMovie>) {
+        synchronized(rememberedMovies) {
+            for (movie in movies) {
+                if (movie.streamId > 0) rememberedMovies[movie.streamId] = movie
+            }
+        }
+    }
+
+    fun getRememberedMovie(streamId: Int): XtreamMovie? =
+        synchronized(rememberedMovies) { rememberedMovies[streamId] }
+
+    fun rememberSeries(series: Collection<XtreamSeries>) {
+        synchronized(rememberedSeries) {
+            for (item in series) {
+                if (item.seriesId > 0) rememberedSeries[item.seriesId] = item
+            }
+        }
+    }
+
+    fun getRememberedSeries(seriesId: Int): XtreamSeries? =
+        synchronized(rememberedSeries) { rememberedSeries[seriesId] }
 
     /** Fast lookup of a VOD movie title from the in-memory 5-min cache. */
     fun getCachedVodTitle(streamId: Int): String? =
-        vodStreamsCache?.data?.find { it.streamId == streamId }?.name
+        getRememberedMovie(streamId)?.name
+            ?: vodStreamsCache?.data?.find { it.streamId == streamId }?.name
 
     /** Returns the full cached VOD stream list (null if not yet loaded or stale). */
     fun getCachedVodStreams(): List<XtreamMovie>? =
         vodStreamsCache?.takeUnless { it.isStale(VOD_CACHE_TTL_MS) }?.data
+
+    fun getCachedLiveStreams(): List<XtreamChannel>? =
+        liveStreamsCache?.takeUnless { it.isStale(LIVE_CACHE_TTL_MS) }?.data
+
+    fun getCachedSeries(): List<XtreamSeries>? =
+        seriesCache?.takeUnless { it.isStale(VOD_CACHE_TTL_MS) }?.data
 
     // ── In-memory cache ────────────────────────────────────────────────────────
     // Live categories/streams: 5-min TTL (changes more frequently)
@@ -63,6 +181,7 @@ class XtreamRepository @Inject constructor(
         const val LIVE_CACHE_TTL_MS  = 5  * 60 * 1_000L   // 5 minutes for live data
         const val VOD_CACHE_TTL_MS   = 15 * 60 * 1_000L   // 15 minutes for VOD lists
         const val INFO_CACHE_TTL_MS  = 15 * 60 * 1_000L   // 15 minutes for movie/series detail
+        const val SHORT_EPG_CACHE_TTL_MS = 15 * 60 * 1_000L
     }
 
     private data class CacheEntry<T>(val data: T, val timestamp: Long = System.currentTimeMillis()) {
@@ -75,14 +194,28 @@ class XtreamRepository @Inject constructor(
     private var vodStreamsCache: CacheEntry<List<XtreamMovie>>? = null
     private var seriesCategCache: CacheEntry<List<XtreamCategory>>? = null
     private var seriesCache: CacheEntry<List<XtreamSeries>>? = null
+    private val liveStreamsMutex = Mutex()
+    private val vodStreamsMutex = Mutex()
+    private val seriesMutex = Mutex()
     // VodInfo cache: keyed by streamId, prevents rate-limiting on rapid movie opens
     private val vodInfoCache = mutableMapOf<Int, CacheEntry<XtreamMovieInfo>>()
+    // S-029: seriesInfoCache — capped at 50 entries (series info is heavier: full episode manifest)
+    private val seriesInfoCache = mutableMapOf<Int, CacheEntry<XtreamSeriesInfo>>()
+    private val shortEpgBatchMutex = Mutex()
+    private val shortEpgCache = object :
+        LinkedHashMap<Int, CacheEntry<List<XtreamEpgProgram>>>(256, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<Int, CacheEntry<List<XtreamEpgProgram>>>?
+        ): Boolean = size > 3_000
+    }
 
     fun invalidateCache() {
         liveCategCache = null; liveStreamsCache = null
         vodCategCache = null; vodStreamsCache = null
         seriesCategCache = null; seriesCache = null
         vodInfoCache.clear()
+        seriesInfoCache.clear()
+        synchronized(shortEpgCache) { shortEpgCache.clear() }
     }
 
     // ── Credentials ────────────────────────────────────────────────────
@@ -92,14 +225,124 @@ class XtreamRepository @Inject constructor(
         this.username = profile.username
         this.password = profile.password
         this.isConnected = true
+        this.providerTimezoneId = null
+        activeProviderKey.value = providerKey(this.serverUrl, this.username)
         invalidateCache()   // fresh login = stale cache
+        liveChannelList = emptyList()
+        liveChannelIndex = 0
         Timber.d("Connected to Xtream server: $serverUrl")
+    }
+
+    /**
+     * Fetch `player_api.php` server_info and cache [providerTimezoneId].
+     * Safe to call after [connect]; failures leave timezone as UTC fallback.
+     */
+    suspend fun refreshProviderTimezone() = withContext(Dispatchers.IO) {
+        if (!isConnected || serverUrl.isEmpty()) return@withContext
+        try {
+            val body = get("$serverUrl/player_api.php?username=$username&password=$password")
+            val auth = gson.fromJson(body, XtreamAuth::class.java)
+            val tz = auth.serverInfo.timezone?.trim()?.takeIf { it.isNotEmpty() }
+            providerTimezoneId = tz
+            Timber.i("Provider timezone: ${tz ?: "unknown (UTC fallback)"}")
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to refresh provider timezone")
+        }
+    }
+
+    /**
+     * Switch the active provider (Module 3.2 — account-cache isolation).
+     *
+     * Performs a mandatory cascade clear of the previous account's persisted catalog
+     * (channels + EPG in Room) and all in-memory caches BEFORE the new provider's
+     * credentials go live, so account A's channels/guide can never leak into account B.
+     * Call this instead of [connect] from the account-switch / re-credential flows.
+     */
+    suspend fun switchAccount(profile: XtreamProfile) {
+        clearCachedCatalog()
+        connect(profile)
+    }
+
+    /**
+     * Cascade-delete the persisted catalog cache (channels, EPG) and reset every
+     * in-memory cache/StateFlow-backed structure. Safe to call off the main thread.
+     */
+    suspend fun clearCachedCatalog() = withContext(Dispatchers.IO) {
+        runCatching { channelDao.deleteAll() }
+            .onFailure { Timber.w(it, "Account switch: failed to clear channels table") }
+        runCatching { epgProgramDao.deleteAll() }
+            .onFailure { Timber.w(it, "Account switch: failed to clear epg_programs table") }
+        liveChannelList = emptyList()
+        liveChannelIndex = 0
+        invalidateCache()
+        Timber.i("Account switch: cleared persisted channels + EPG and in-memory caches")
     }
 
     fun disconnect() {
         serverUrl = ""; username = ""; password = ""
         isConnected = false
+        providerTimezoneId = null
+        activeProviderKey.value = ""
         invalidateCache()
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun observeHiddenCategoryIds(contentType: String): Flow<Set<String>> =
+        activeProviderKey.flatMapLatest { providerKey ->
+            if (providerKey.isBlank()) {
+                flowOf(emptySet())
+            } else {
+                hiddenCategoryDao.observeHiddenIds(providerKey, contentType).map { it.toSet() }
+            }
+        }
+
+    fun observeVisibleCategories(
+        contentType: String,
+        categories: Flow<List<XtreamCategory>>
+    ): Flow<List<XtreamCategory>> =
+        combine(categories, observeHiddenCategoryIds(contentType)) { items, hiddenIds ->
+            items.filterNot { it.categoryId in hiddenIds }
+        }
+
+    suspend fun filterVisibleCategories(
+        contentType: String,
+        categories: List<XtreamCategory>
+    ): List<XtreamCategory> {
+        val providerKey = activeProviderKey.value
+        if (providerKey.isBlank()) return categories
+        val hiddenIds = hiddenCategoryDao.getHiddenIds(providerKey, contentType).toHashSet()
+        return categories.filterNot { it.categoryId in hiddenIds }
+    }
+
+    suspend fun toggleCategoryVisibility(contentType: String, categoryId: String) {
+        val providerKey = activeProviderKey.value
+        if (providerKey.isBlank() || categoryId.isBlank()) return
+        if (categoryId in hiddenCategoryDao.getHiddenIds(providerKey, contentType)) {
+            hiddenCategoryDao.show(providerKey, contentType, categoryId)
+        } else {
+            hiddenCategoryDao.hide(HiddenCategoryEntity(providerKey, contentType, categoryId))
+        }
+    }
+
+    suspend fun showAllCategories(contentType: String) {
+        val providerKey = activeProviderKey.value
+        if (providerKey.isNotBlank()) hiddenCategoryDao.showAll(providerKey, contentType)
+    }
+
+    suspend fun importHiddenCategoriesIfEmpty(contentType: String, categoryIds: Set<String>) {
+        val providerKey = activeProviderKey.value
+        if (providerKey.isBlank() || categoryIds.isEmpty()) return
+        if (hiddenCategoryDao.getHiddenIds(providerKey, contentType).isNotEmpty()) return
+        categoryIds.forEach { categoryId ->
+            hiddenCategoryDao.hide(HiddenCategoryEntity(providerKey, contentType, categoryId))
+        }
+    }
+
+    private fun providerKey(serverUrl: String, username: String): String {
+        val raw = "${serverUrl.trimEnd('/').lowercase(Locale.US)}|${username.trim()}"
+        return MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
     }
 
     // ── Internal helpers ───────────────────────────────────────────────
@@ -119,6 +362,55 @@ class XtreamRepository @Inject constructor(
         return response.body?.string() ?: throw Exception("Empty response body")
     }
 
+    /** Safely parse JSON array. Returns emptyList if the server returns '{}' instead of '[]'. */
+    private fun <T> parseJsonArray(body: String, clazz: Class<T>): List<T> {
+        val trimmed = body.trim()
+        if (trimmed == "{}" || trimmed == "null" || trimmed.isEmpty()) return emptyList()
+        val listType = com.google.gson.reflect.TypeToken.getParameterized(List::class.java, clazz).type
+        return gson.fromJson(body, listType) ?: emptyList()
+    }
+
+    /**
+     * Parse large catalog arrays directly from the response stream.
+     *
+     * Keeping a multi-megabyte JSON String alive beside the parsed catalog creates a
+     * large temporary heap spike on Fire TV. Streaming avoids that duplicate allocation.
+     */
+    private fun <T> getJsonArray(url: String, clazz: Class<T>): List<T> {
+        val request = Request.Builder().url(url).build()
+        okHttpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw Exception("HTTP ${response.code}: ${response.message}")
+            }
+            val body = response.body ?: throw Exception("Empty response body")
+            val reader = com.google.gson.stream.JsonReader(InputStreamReader(body.byteStream()))
+            return try {
+                when (reader.peek()) {
+                    com.google.gson.stream.JsonToken.BEGIN_ARRAY -> {
+                        val result = ArrayList<T>()
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            result.add(gson.fromJson(reader, clazz))
+                        }
+                        reader.endArray()
+                        result
+                    }
+                    com.google.gson.stream.JsonToken.NULL -> {
+                        reader.nextNull()
+                        emptyList()
+                    }
+                    else -> {
+                        // Several Xtream servers use {} for an empty result.
+                        reader.skipValue()
+                        emptyList()
+                    }
+                }
+            } finally {
+                reader.close()
+            }
+        }
+    }
+
     // ── Authentication ─────────────────────────────────────────────────
 
     /** Validate credentials against the server. Returns XtreamAuth on success. */
@@ -130,6 +422,8 @@ class XtreamRepository @Inject constructor(
             if (auth.userInfo.auth == 0) {
                 Result.failure(Exception("Invalid username or password"))
             } else {
+                providerTimezoneId = auth.serverInfo.timezone?.trim()?.takeIf { it.isNotEmpty() }
+                Timber.i("Authenticated; provider timezone=${providerTimezoneId ?: "unknown"}")
                 Result.success(auth)
             }
         } catch (e: Exception) {
@@ -158,7 +452,7 @@ class XtreamRepository @Inject constructor(
         liveCategCache?.takeUnless { it.isStale(LIVE_CACHE_TTL_MS) }?.let { return@withContext Result.success(it.data) }
         try {
             val body = get(apiUrl("get_live_categories"))
-            val list = gson.fromJson(body, Array<XtreamCategory>::class.java).toList()
+            val list = parseJsonArray(body, XtreamCategory::class.java)
             liveCategCache = CacheEntry(list)
             Result.success(list)
         } catch (e: Exception) {
@@ -169,16 +463,25 @@ class XtreamRepository @Inject constructor(
 
     suspend fun getLiveStreams(categoryId: String? = null): Result<List<XtreamChannel>> =
         withContext(Dispatchers.IO) {
-            // Only cache the "all streams" fetch (categoryId == null)
             if (categoryId == null) {
                 liveStreamsCache?.takeUnless { it.isStale(LIVE_CACHE_TTL_MS) }?.let { return@withContext Result.success(it.data) }
+                return@withContext liveStreamsMutex.withLock {
+                    liveStreamsCache?.takeUnless { it.isStale(LIVE_CACHE_TTL_MS) }?.let {
+                        return@withLock Result.success(it.data)
+                    }
+                    try {
+                        val list = getJsonArray(apiUrl("get_live_streams"), XtreamChannel::class.java)
+                        liveStreamsCache = CacheEntry(list)
+                        Result.success(list)
+                    } catch (e: Exception) {
+                        Timber.e(e, "Failed to fetch live streams")
+                        Result.failure(e)
+                    }
+                }
             }
             try {
-                val url = if (categoryId != null) apiUrl("get_live_streams", "category_id" to categoryId)
-                          else apiUrl("get_live_streams")
-                val body = get(url)
-                val list = gson.fromJson(body, Array<XtreamChannel>::class.java).toList()
-                if (categoryId == null) liveStreamsCache = CacheEntry(list)
+                val url = apiUrl("get_live_streams", "category_id" to categoryId)
+                val list = getJsonArray(url, XtreamChannel::class.java)
                 Result.success(list)
             } catch (e: Exception) {
                 Timber.e(e, "Failed to fetch live streams")
@@ -189,13 +492,31 @@ class XtreamRepository @Inject constructor(
     fun getLiveStreamUrl(streamId: Int, format: String = "ts"): String =
         "$serverUrl/live/$username/$password/$streamId.$format"
 
+    /**
+     * Xtream catch-up / archive endpoint.
+     * Start format: yyyy-MM-dd:HH-mm, duration in minutes.
+     */
+    fun getTimeshiftStreamUrl(
+        streamId: Int,
+        startTimestampSec: Long,
+        durationMinutes: Int,
+        extension: String = "ts"
+    ): String {
+        val safeDuration = durationMinutes.coerceAtLeast(1)
+        val startUtc = SimpleDateFormat("yyyy-MM-dd:HH-mm", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(startTimestampSec.coerceAtLeast(0L) * 1000L))
+        val safeExt = extension.ifBlank { "ts" }
+        return "$serverUrl/timeshift/$username/$password/$safeDuration/$startUtc/$streamId.$safeExt"
+    }
+
     // ── VOD / Movies ───────────────────────────────────────────────────
 
     suspend fun getVodCategories(): Result<List<XtreamCategory>> = withContext(Dispatchers.IO) {
         vodCategCache?.takeUnless { it.isStale(VOD_CACHE_TTL_MS) }?.let { return@withContext Result.success(it.data) }
         try {
             val body = get(apiUrl("get_vod_categories"))
-            val list = gson.fromJson(body, Array<XtreamCategory>::class.java).toList()
+            val list = parseJsonArray(body, XtreamCategory::class.java)
             vodCategCache = CacheEntry(list)
             Result.success(list)
         } catch (e: Exception) {
@@ -208,13 +529,26 @@ class XtreamRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             if (categoryId == null) {
                 vodStreamsCache?.takeUnless { it.isStale(VOD_CACHE_TTL_MS) }?.let { return@withContext Result.success(it.data) }
+                return@withContext vodStreamsMutex.withLock {
+                    vodStreamsCache?.takeUnless { it.isStale(VOD_CACHE_TTL_MS) }?.let {
+                        return@withLock Result.success(it.data)
+                    }
+                    try {
+                        val list = getJsonArray(apiUrl("get_vod_streams"), XtreamMovie::class.java)
+                        yield()
+                        vodStreamsCache = CacheEntry(list)
+                        rememberMovies(list)
+                        Result.success(list)
+                    } catch (e: Exception) {
+                        Timber.e(e, "Failed to fetch VOD streams")
+                        Result.failure(e)
+                    }
+                }
             }
             try {
-                val url = if (categoryId != null) apiUrl("get_vod_streams", "category_id" to categoryId)
-                          else apiUrl("get_vod_streams")
-                val body = get(url)
-                val list = gson.fromJson(body, Array<XtreamMovie>::class.java).toList()
-                if (categoryId == null) vodStreamsCache = CacheEntry(list)
+                val url = apiUrl("get_vod_streams", "category_id" to categoryId)
+                val list = getJsonArray(url, XtreamMovie::class.java)
+                rememberMovies(list)
                 Result.success(list)
             } catch (e: Exception) {
                 Timber.e(e, "Failed to fetch VOD streams")
@@ -236,7 +570,33 @@ class XtreamRepository @Inject constructor(
                 if (attempt > 0) delay(1000L * attempt)  // 1s, 2s backoff
                 val body = get(apiUrl("get_vod_info", "vod_id" to vodId.toString()))
                 val info = gson.fromJson(body, XtreamMovieInfo::class.java)
+                // HIGH-005: Cap cache at 100 entries (FIFO eviction) to prevent
+                // unbounded growth on providers with 10,000+ VOD titles (~50–150 MB).
+                // Cap at 30 entries (~6MB) — reduced from 100 to ease Firestick heap pressure.
+                // Cap at 80 entries — browsing many movies was evicting useful detail
+                // too aggressively (30) and contributing to "Movie not found" UX.
+                if (vodInfoCache.size >= 80) vodInfoCache.remove(vodInfoCache.keys.first())
                 vodInfoCache[vodId] = CacheEntry(info)
+                info.movieData?.let { md ->
+                    rememberMovies(
+                        listOf(
+                            XtreamMovie(
+                                num = 0,
+                                name = md.name ?: info.info.name ?: "Movie $vodId",
+                                streamType = "movie",
+                                streamId = md.streamId.takeIf { it > 0 } ?: vodId,
+                                streamIcon = info.info.movieImage ?: info.info.coverBig,
+                                rating = null,
+                                rating5Based = info.info.rating5Based,
+                                added = md.added,
+                                categoryId = md.categoryId,
+                                containerExtension = md.containerExtension,
+                                customSid = md.customSid,
+                                directSource = md.directSource
+                            )
+                        )
+                    )
+                }
                 return@withContext Result.success(info)
             } catch (e: Exception) {
                 lastException = e
@@ -256,7 +616,7 @@ class XtreamRepository @Inject constructor(
         seriesCategCache?.takeUnless { it.isStale(VOD_CACHE_TTL_MS) }?.let { return@withContext Result.success(it.data) }
         try {
             val body = get(apiUrl("get_series_categories"))
-            val list = gson.fromJson(body, Array<XtreamCategory>::class.java).toList()
+            val list = parseJsonArray(body, XtreamCategory::class.java)
             seriesCategCache = CacheEntry(list)
             Result.success(list)
         } catch (e: Exception) {
@@ -269,13 +629,26 @@ class XtreamRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             if (categoryId == null) {
                 seriesCache?.takeUnless { it.isStale(VOD_CACHE_TTL_MS) }?.let { return@withContext Result.success(it.data) }
+                return@withContext seriesMutex.withLock {
+                    seriesCache?.takeUnless { it.isStale(VOD_CACHE_TTL_MS) }?.let {
+                        return@withLock Result.success(it.data)
+                    }
+                    try {
+                        val list = getJsonArray(apiUrl("get_series"), XtreamSeries::class.java)
+                        yield()
+                        seriesCache = CacheEntry(list)
+                        rememberSeries(list)
+                        Result.success(list)
+                    } catch (e: Exception) {
+                        Timber.e(e, "Failed to fetch series")
+                        Result.failure(e)
+                    }
+                }
             }
             try {
-                val url = if (categoryId != null) apiUrl("get_series", "category_id" to categoryId)
-                          else apiUrl("get_series")
-                val body = get(url)
-                val list = gson.fromJson(body, Array<XtreamSeries>::class.java).toList()
-                if (categoryId == null) seriesCache = CacheEntry(list)
+                val url = apiUrl("get_series", "category_id" to categoryId)
+                val list = getJsonArray(url, XtreamSeries::class.java)
+                rememberSeries(list)
                 Result.success(list)
             } catch (e: Exception) {
                 Timber.e(e, "Failed to fetch series")
@@ -284,13 +657,28 @@ class XtreamRepository @Inject constructor(
         }
 
     suspend fun getSeriesInfo(seriesId: Int): Result<XtreamSeriesInfo> = withContext(Dispatchers.IO) {
-        try {
-            val body = get(apiUrl("get_series_info", "series_id" to seriesId.toString()))
-            Result.success(gson.fromJson(body, XtreamSeriesInfo::class.java))
-        } catch (e: Exception) {
-            Timber.e(e, "Failed to fetch series info")
-            Result.failure(e)
+        // S-029: Return cached entry if still fresh (same TTL as VOD info)
+        seriesInfoCache[seriesId]?.takeUnless { it.isStale(INFO_CACHE_TTL_MS) }?.let {
+            return@withContext Result.success(it.data)
         }
+        var lastException: Exception? = null
+        repeat(3) { attempt ->
+            try {
+                if (attempt > 0) delay(750L * attempt)
+                val body = get(apiUrl("get_series_info", "series_id" to seriesId.toString()))
+                val info = gson.fromJson(body, XtreamSeriesInfo::class.java)
+                // Cap at 40 — browsing many series was thrashing the tiny 10-entry cache
+                // and making Favorites / reopen look "not found" after a session.
+                if (seriesInfoCache.size >= 40) seriesInfoCache.remove(seriesInfoCache.keys.first())
+                seriesInfoCache[seriesId] = CacheEntry(info)
+                return@withContext Result.success(info)
+            } catch (e: Exception) {
+                lastException = e
+                Timber.w("getSeriesInfo attempt ${attempt + 1} failed for seriesId=$seriesId: ${e.message}")
+            }
+        }
+        Timber.e(lastException, "Failed to fetch series info after 3 attempts for seriesId=$seriesId")
+        Result.failure(lastException ?: Exception("Unknown error"))
     }
 
     fun getSeriesStreamUrl(episodeId: String, extension: String): String =
@@ -306,14 +694,188 @@ class XtreamRepository @Inject constructor(
         try { String(Base64.decode(raw, Base64.DEFAULT)).trim() }
         catch (_: Exception) { raw }
 
-    /** Apply Base64 decoding to every program's title and description. */
-    private fun decodeEpgPrograms(programs: List<XtreamEpgProgram>): List<XtreamEpgProgram> =
-        programs.map { p ->
-            p.copy(
-                title       = decodeEpgString(p.title),
-                description = p.description?.let { decodeEpgString(it) }
+    /**
+     * Xtream panels normally return epoch seconds, but a few return milliseconds.
+     * Normalizing at the network boundary keeps EPG comparisons in UTC while every
+     * screen formats those instants in the Fire TV device's local timezone.
+     */
+    private fun normalizeEpgEpochSeconds(value: Long): Long =
+        if (value > 20_000_000_000L) value / 1_000L else value
+
+    /**
+     * Prefer the panel's Unix epoch when valid. Wall-clock `start`/`end` strings without
+     * an offset are treated as **UTC** first (Xtream norm). Parsing them in the provider
+     * geographic zone (e.g. America/Denver) made Mountain Firesticks show times ~6 hours
+     * ahead (7:29 AM when it was really 1:29 AM MDT).
+     *
+     * If a numeric epoch agrees with the provider-zone reading of a UTC-intended string
+     * (panel bug / PHP strtotime in server TZ), we correct back to the UTC wall reading.
+     */
+    private fun parseEpgWallClockSeconds(raw: String, timeZone: TimeZone): Long {
+        val value = raw.trim()
+        if (!Regex("^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}(:\\d{2})?$").matches(value)) {
+            return 0L
+        }
+        val pattern = if (value.length == 16) "yyyy-MM-dd HH:mm" else "yyyy-MM-dd HH:mm:ss"
+        return runCatching {
+            SimpleDateFormat(pattern, Locale.US).apply {
+                isLenient = false
+                this.timeZone = timeZone
+            }.parse(value.replace('T', ' '))?.time?.div(1_000L) ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    private fun reconcileProviderEpgTime(raw: String, epochSeconds: Long): Long {
+        val providerEpoch = normalizeEpgEpochSeconds(epochSeconds)
+        val utcWall = parseEpgWallClockSeconds(raw, TimeZone.getTimeZone("UTC"))
+        val providerWall = parseEpgWallClockSeconds(raw, providerTimeZone())
+
+        if (providerEpoch > 1_000_000_000L) {
+            if (utcWall > 0L && providerWall > 0L && utcWall != providerWall) {
+                val matchesUtc = kotlin.math.abs(providerEpoch - utcWall) <= 180L
+                val matchesProvider = kotlin.math.abs(providerEpoch - providerWall) <= 180L
+                // Epoch equals provider-local parse of a string that is actually UTC →
+                // times land ~|offset| hours ahead on Firestick (Mountain = ~6h in summer).
+                if (matchesProvider && !matchesUtc) {
+                    Timber.d(
+                        "EPG: correcting TZ-skewed epoch $providerEpoch → UTC wall $utcWall " +
+                            "(provider=${providerTimeZone().id})"
+                    )
+                    return utcWall
+                }
+                // Epoch closer to the geographic-zone parse than to UTC (within 3 min of
+                // either reading's hour bucket) — still treat wall clock as UTC.
+                if (!matchesUtc) {
+                    val deltaProv = kotlin.math.abs(providerEpoch - providerWall)
+                    val deltaUtc = kotlin.math.abs(providerEpoch - utcWall)
+                    val skewHours = kotlin.math.abs(providerWall - utcWall) / 3_600L
+                    if (deltaProv < deltaUtc && skewHours in 4L..9L && deltaProv <= 180L) {
+                        Timber.d(
+                            "EPG: correcting near-provider epoch $providerEpoch → UTC wall $utcWall"
+                        )
+                        return utcWall
+                    }
+                }
+            }
+            // No usable wall clock, but epoch is classic hours ahead of device "now"
+            // relative to a typical programme mid — leave for alignEpgProgramsToNow.
+            return providerEpoch
+        }
+
+        return when {
+            utcWall > 0L -> utcWall
+            providerWall > 0L -> providerWall
+            else -> providerEpoch
+        }
+    }
+
+    /**
+     * If most listings sit hours ahead/behind "now", snap by whole hours so ON NOW
+     * matches real wall-clock programming (fixes residual panel skew).
+     *
+     * Public so Live/Guide Room XMLTV rows can reuse the same correction as short-EPG.
+     */
+    fun alignEpgListing(programs: List<XtreamEpgProgram>): List<XtreamEpgProgram> =
+        alignEpgProgramsToNow(programs)
+
+    /**
+     * If most listings sit hours ahead/behind "now", snap by whole hours so ON NOW
+     * matches real wall-clock programming (fixes residual panel skew).
+     */
+    private fun alignEpgProgramsToNow(programs: List<XtreamEpgProgram>): List<XtreamEpgProgram> {
+        if (programs.isEmpty()) return programs
+        val nowSec = System.currentTimeMillis() / 1000L
+        val usable = programs.filter {
+            it.startTimestamp > 1_000_000_000L && it.stopTimestamp > it.startTimestamp
+        }
+        if (usable.isEmpty()) return programs
+
+        fun score(shiftSec: Long): Int =
+            usable.count { prog ->
+                val start = prog.startTimestamp - shiftSec
+                val stop = prog.stopTimestamp - shiftSec
+                nowSec in start until stop
+            }
+
+        val baseScore = score(0L)
+        // Already well aligned — leave alone.
+        if (baseScore >= (usable.size / 3).coerceAtLeast(1)) return programs
+
+        var bestShift = 0L
+        var bestScore = baseScore
+        for (hours in -12..12) {
+            if (hours == 0) continue
+            val shift = hours * 3_600L
+            val s = score(shift)
+            if (s > bestScore) {
+                bestScore = s
+                bestShift = shift
+            }
+        }
+
+        // Also trust panel now_playing flags when present.
+        val flagged = usable.filter { it.nowPlaying == 1 }
+        if (flagged.isNotEmpty()) {
+            val midShifts = flagged.map { (it.startTimestamp + it.stopTimestamp) / 2L - nowSec }
+            val median = midShifts.sorted()[midShifts.size / 2]
+            val snappedHours = ((median / 3_600.0).toInt())
+            if (snappedHours != 0) {
+                val flagShift = snappedHours * 3_600L
+                val flagScore = score(flagShift)
+                if (flagScore > bestScore) {
+                    bestScore = flagScore
+                    bestShift = flagShift
+                }
+            }
+        }
+
+        // Single-programme short EPG: if that slot is classic TZ hours off "now", still snap.
+        if (bestShift == 0L && usable.size == 1 && flagged.isEmpty()) {
+            val only = usable.first()
+            val mid = (only.startTimestamp + only.stopTimestamp) / 2L
+            val hoursOff = (((mid - nowSec) / 3_600.0).toInt())
+            if (kotlin.math.abs(hoursOff) in setOf(4, 5, 6, 7, 8, 9)) {
+                bestShift = hoursOff * 3_600L
+                bestScore = score(bestShift)
+            }
+        }
+
+        if (bestShift == 0L || bestScore <= baseScore) return programs
+        val hours = (bestShift / 3_600L).toInt()
+        val commonTzSkew = kotlin.math.abs(hours) in setOf(4, 5, 6, 7, 8, 9)
+        // Short listings often have only one "now" hit — still accept classic TZ skew hours.
+        if (bestScore < 1) return programs
+        if (bestScore == 1 && !commonTzSkew && flagged.isEmpty()) return programs
+
+        Timber.i(
+            "EPG: applying ${bestShift / 3600L}h alignment shift " +
+                "(score $baseScore → $bestScore, n=${usable.size})"
+        )
+        return programs.map { prog ->
+            if (prog.startTimestamp <= 0L) prog
+            else prog.copy(
+                startTimestamp = prog.startTimestamp - bestShift,
+                stopTimestamp = prog.stopTimestamp - bestShift
             )
         }
+    }
+
+    /** Apply Base64 decoding and timestamp normalization to every program. */
+    private fun decodeEpgPrograms(programs: List<XtreamEpgProgram>): List<XtreamEpgProgram> {
+        val decoded = programs.map { p ->
+            val startText = decodeEpgString(p.start)
+            val endText = decodeEpgString(p.end)
+            p.copy(
+                title       = decodeEpgString(p.title),
+                description = p.description?.let { decodeEpgString(it) },
+                start       = startText,
+                end         = endText,
+                startTimestamp = reconcileProviderEpgTime(startText, p.startTimestamp),
+                stopTimestamp = reconcileProviderEpgTime(endText, p.stopTimestamp)
+            )
+        }
+        return alignEpgProgramsToNow(decoded)
+    }
 
     /**
      * Get short EPG (current + next N programs) for a single live stream.
@@ -321,12 +883,21 @@ class XtreamRepository @Inject constructor(
      */
     suspend fun getShortEpg(streamId: Int, limit: Int = 4): Result<List<XtreamEpgProgram>> =
         withContext(Dispatchers.IO) {
+            synchronized(shortEpgCache) {
+                shortEpgCache[streamId]
+                    ?.takeUnless { it.isStale(SHORT_EPG_CACHE_TTL_MS) }
+                    ?.let { return@withContext Result.success(it.data.take(limit)) }
+            }
             try {
                 val body = get(apiUrl("get_short_epg",
                     "stream_id" to streamId.toString(),
                     "limit" to limit.toString()))
                 val listing = gson.fromJson(body, XtreamEpgListing::class.java)
-                Result.success(decodeEpgPrograms(listing.epgListings))  // Base64 decode
+                val decoded = decodeEpgPrograms(listing.epgListings)
+                synchronized(shortEpgCache) {
+                    shortEpgCache[streamId] = CacheEntry(decoded)
+                }
+                Result.success(decoded)
             } catch (e: Exception) {
                 Timber.e(e, "Failed to fetch short EPG for stream $streamId")
                 Result.failure(e)
@@ -364,25 +935,47 @@ class XtreamRepository @Inject constructor(
         limit: Int = 4
     ): Map<Int, List<XtreamEpgProgram>> = withContext(Dispatchers.IO) {
         val result = mutableMapOf<Int, List<XtreamEpgProgram>>()
-        streamIds.chunked(10).forEach { chunk ->   // reduced from 20 → 10 per batch
-            coroutineScope {
-                chunk.map { id ->
-                    async {
-                        id to try {
-                            val body = get(apiUrl("get_short_epg",
-                                "stream_id" to id.toString(),
-                                "limit" to limit.toString()))
-                            val programs = gson.fromJson(body, XtreamEpgListing::class.java).epgListings
-                            decodeEpgPrograms(programs)   // Base64 decode titles/descriptions
-                        } catch (e: Exception) {
-                            Timber.w("EPG fetch failed for $id: ${e.message}")
-                            emptyList<XtreamEpgProgram>()
+        val missingIds = ArrayList<Int>(streamIds.size)
+        synchronized(shortEpgCache) {
+            streamIds.distinct().forEach { id ->
+                val cached = shortEpgCache[id]?.takeUnless { it.isStale(SHORT_EPG_CACHE_TTL_MS) }
+                if (cached != null) result[id] = cached.data.take(limit) else missingIds += id
+            }
+        }
+        if (missingIds.isNotEmpty()) {
+            shortEpgBatchMutex.withLock {
+                val stillMissing = ArrayList<Int>(missingIds.size)
+                synchronized(shortEpgCache) {
+                    missingIds.forEach { id ->
+                        val cached = shortEpgCache[id]?.takeUnless { it.isStale(SHORT_EPG_CACHE_TTL_MS) }
+                        if (cached != null) result[id] = cached.data.take(limit) else stillMissing += id
+                    }
+                }
+                stillMissing.chunked(10).forEach { chunk ->
+                    coroutineScope {
+                        chunk.map { id ->
+                            async {
+                                id to try {
+                                    val body = get(apiUrl("get_short_epg",
+                                        "stream_id" to id.toString(),
+                                        "limit" to limit.toString()))
+                                    val programs = gson.fromJson(body, XtreamEpgListing::class.java).epgListings
+                                    decodeEpgPrograms(programs)
+                                } catch (e: Exception) {
+                                    Timber.w("EPG fetch failed for $id: ${e.message}")
+                                    emptyList<XtreamEpgProgram>()
+                                }
+                            }
+                        }.awaitAll().forEach { (id, programs) ->
+                            result[id] = programs
+                            synchronized(shortEpgCache) {
+                                shortEpgCache[id] = CacheEntry(programs)
+                            }
                         }
                     }
-                }.awaitAll().forEach { (id, programs) -> result[id] = programs }
+                    kotlinx.coroutines.delay(140L)
+                }
             }
-            // Increased pause between chunks: 200ms (was 100ms) reduces server rate-limiting
-            kotlinx.coroutines.delay(200L)
         }
         result
     }
@@ -412,11 +1005,15 @@ class XtreamRepository @Inject constructor(
 
     /**
      * Fetch the full 7-day XMLTV EPG file from /xmltv.php and parse it.
-     * Returns a list of [EpgProgramEntity] ready to store in Room.
-     * Falls back to empty list on any error — short EPG API is the fallback.
+     * Returns programmes (once per channel) plus alias→canonical map for Room.
+     * Falls back to empty result on any error — short EPG API is the fallback.
      */
-    suspend fun fetchXmltvEpg(): List<EpgProgramEntity> = withContext(Dispatchers.IO) {
-        if (!isConnected || serverUrl.isEmpty()) return@withContext emptyList()
+    suspend fun fetchXmltvEpg(
+        acceptedChannelIds: Set<String> = emptySet()
+    ): XmltvParser.ParseResult = withContext(Dispatchers.IO) {
+        if (!isConnected || serverUrl.isEmpty()) {
+            return@withContext XmltvParser.ParseResult(emptyList(), emptyMap())
+        }
         try {
             val url = "$serverUrl/xmltv.php?username=$username&password=$password"
             val request = Request.Builder().url(url).build()
@@ -424,17 +1021,99 @@ class XtreamRepository @Inject constructor(
             if (!response.isSuccessful) {
                 Timber.w("XMLTV fetch failed: HTTP ${response.code}")
                 response.close()
-                return@withContext emptyList()
+                return@withContext XmltvParser.ParseResult(emptyList(), emptyMap())
             }
             val stream = response.body?.byteStream()
-                ?: run { response.close(); return@withContext emptyList() }
-            val programs = XmltvParser.parse(stream)
+                ?: run {
+                    response.close()
+                    return@withContext XmltvParser.ParseResult(emptyList(), emptyMap())
+                }
+            val parsed = xmltvStream(stream, url, response.header("Content-Encoding")).use {
+                // Provider xmltv.php almost always stamps UTC (often with +0000). Using the
+                // geographic server_info timezone for offset-less rows skewed Mountain by ~6h.
+                XmltvParser.parse(
+                    it,
+                    acceptedChannelIds,
+                    sourceTimeZone = TimeZone.getTimeZone("UTC")
+                )
+            }
             response.close()
-            Timber.i("XMLTV: fetched ${programs.size} programs")
-            programs
+            Timber.i(
+                "XMLTV: fetched ${parsed.programs.size} programs, " +
+                    "${parsed.aliasToCanonical.size} aliases"
+            )
+            parsed
         } catch (e: Exception) {
             Timber.e(e, "Failed to fetch XMLTV EPG")
-            emptyList()
+            XmltvParser.ParseResult(emptyList(), emptyMap())
         }
+    }
+
+    /**
+     * Fetch a third-party XMLTV source. These feeds are intentionally parsed without
+     * an accepted-id filter because display-name aliases are what raise guide coverage
+     * when provider `epg_channel_id` values are missing or wrong.
+     */
+    suspend fun fetchExternalXmltvEpg(
+        sourceUrl: String,
+        maxPrograms: Int = 180_000
+    ): XmltvParser.ParseResult = withContext(Dispatchers.IO) {
+        val cleanUrl = sourceUrl.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            Timber.w("External XMLTV skipped: invalid URL '$sourceUrl'")
+            return@withContext XmltvParser.ParseResult(emptyList(), emptyMap())
+        }
+
+        try {
+            val request = Request.Builder()
+                .url(cleanUrl)
+                .header("User-Agent", "DYLANDOS-IPTV/4.6 Firestick")
+                .build()
+            val response = okHttpClient.newCall(request).execute()
+            if (!response.isSuccessful) {
+                Timber.w("External XMLTV fetch failed: HTTP ${response.code} $cleanUrl")
+                response.close()
+                return@withContext XmltvParser.ParseResult(emptyList(), emptyMap())
+            }
+
+            val stream = response.body?.byteStream()
+                ?: run {
+                    response.close()
+                    return@withContext XmltvParser.ParseResult(emptyList(), emptyMap())
+                }
+            val parsed = xmltvStream(stream, cleanUrl, response.header("Content-Encoding")).use {
+                XmltvParser.parse(
+                    it,
+                    acceptedChannelIds = emptySet(),
+                    maxPrograms = maxPrograms,
+                    sourceTimeZone = EpgSourceDefaults.timeZoneFor(cleanUrl)
+                )
+            }
+            response.close()
+            Timber.i(
+                "External XMLTV: fetched ${parsed.programs.size} programs, " +
+                    "${parsed.aliasToCanonical.size} aliases from $cleanUrl"
+            )
+            parsed
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to fetch external XMLTV EPG from $cleanUrl")
+            XmltvParser.ParseResult(emptyList(), emptyMap())
+        }
+    }
+
+    private fun xmltvStream(
+        rawStream: InputStream,
+        url: String,
+        contentEncoding: String?
+    ): InputStream {
+        val buffered = BufferedInputStream(rawStream)
+        buffered.mark(2)
+        val first = buffered.read()
+        val second = buffered.read()
+        buffered.reset()
+        val gzipByMagic = first == 0x1f && second == 0x8b
+        val gzipByHeader = contentEncoding?.contains("gzip", ignoreCase = true) == true
+        val gzipByName = url.substringBefore('?').endsWith(".gz", ignoreCase = true)
+        return if (gzipByMagic || gzipByHeader || gzipByName) GZIPInputStream(buffered) else buffered
     }
 }

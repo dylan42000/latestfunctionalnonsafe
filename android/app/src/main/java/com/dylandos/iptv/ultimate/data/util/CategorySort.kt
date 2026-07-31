@@ -13,39 +13,27 @@ import com.dylandos.iptv.ultimate.data.model.XtreamCategory
  * like "NBA", "Canal+", "NAT GEO", etc.
  */
 private val US_EN_TOKENS = listOf(
-    "| US",       // e.g. "Sports | US"
-    "| USA",
-    "| EN",
-    "| ENG",
-    "(US)",
-    "(USA)",
-    "(EN)",
-    "(ENG)",
-    " US ",
-    " USA ",
-    " ENG ",
-    "ENGLISH",
-    "NORTH AMERICA",
-    "NORTH AMERICAN",
-    "AMERICAN",
+    "US",
+    "USA",
+    "U.S.",
     "UNITED STATES",
-    // starts-with guards (handled by prefix check below)
+    "AMERICA",
+    "AMERICAN",
+    "EN",
+    "ENG",
+    "ENGLISH",
+    "N.A.",
+    "NORTH AMERICA",
+    "NORTH AMERICAN"
 )
 
 /** Category names that START with these are also promoted. */
-private val US_EN_PREFIXES = listOf(
-    "US ", "USA ", "EN ", "ENG ", "US-", "USA-", "EN-",
-    "US:", "USA:", "EN:", "ENG:", "US|", "USA|"
-)
+private val US_EN_TOKEN_PATTERN = Regex("(^|[^A-Z0-9])(${US_EN_TOKENS.joinToString("|") { Regex.escape(it) }})([^A-Z0-9]|$)")
 
 /** Returns `true` when a category should be sorted to the top. */
 fun XtreamCategory.isUsEnPriority(): Boolean {
     val upper = categoryName.uppercase()
-    if (US_EN_PREFIXES.any { upper.startsWith(it) }) return true
-    if (US_EN_TOKENS.any { upper.contains(it) }) return true
-    // Exact single-word match for very short names like "US", "EN", "ENG", "USA"
-    if (upper.trim() in setOf("US", "USA", "EN", "ENG", "ENGLISH", "AMERICAN")) return true
-    return false
+    return US_EN_TOKEN_PATTERN.containsMatchIn(upper)
 }
 
 /**

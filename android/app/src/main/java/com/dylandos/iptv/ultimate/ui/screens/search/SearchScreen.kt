@@ -40,8 +40,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import com.dylandos.iptv.ultimate.data.model.XtreamChannel
 import com.dylandos.iptv.ultimate.data.model.XtreamMovie
 import com.dylandos.iptv.ultimate.data.model.XtreamSeries
+import com.dylandos.iptv.ultimate.ui.focus.dylandosFocusGroup
+import com.dylandos.iptv.ultimate.ui.focus.dylandosFocusable
+import com.dylandos.iptv.ultimate.ui.focus.isRemoteConfirmKey
 import com.dylandos.iptv.ultimate.ui.navigation.Screen
 import com.dylandos.iptv.ultimate.ui.theme.*
+
+private data class PendingListItem(val id: Int, val type: String, val title: String, val artwork: String?)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -51,12 +56,20 @@ fun SearchScreen(
 ) {
     val query by viewModel.query.collectAsState()
     val results by viewModel.results.collectAsState()
+    // S-023: Recent searches — in-memory list maintained by ViewModel
+    val recentSearches by viewModel.recentSearches.collectAsState()
+    val favorites by viewModel.favorites.collectAsState()
+    val customLists by viewModel.customLists.collectAsState()
+    var pendingListItem by remember { mutableStateOf<PendingListItem?>(null) }
     var selectedTab by remember { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
 
     LaunchedEffect(Unit) { viewModel.loadContent() }
+    LaunchedEffect(Unit) {
+        viewModel.favoriteMessage.collect { snackbarHostState.showSnackbar(it) }
+    }
 
     val tabs = listOf(
         "All"    to (results.channels.size + results.movies.size + results.series.size),
@@ -68,7 +81,7 @@ fun SearchScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgBase)
+            .dylandosScreenBackground()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             TopAppBar(
@@ -149,11 +162,45 @@ fun SearchScreen(
 
             when {
                 results.isLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
-                query.isBlank() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Default.Search, null, tint = TextTertiary, modifier = Modifier.size(64.dp))
-                        Spacer(Modifier.height(12.dp))
-                        Text("Type to search", color = TextTertiary, style = MaterialTheme.typography.titleMedium)
+                query.isBlank() -> {
+                    // S-023: Show recent searches when available, otherwise show placeholder
+                    if (recentSearches.isNotEmpty()) {
+                        LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                            item {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("Recent Searches", color = TextSecondary, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            items(recentSearches) { term ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { viewModel.setQuery(term) }
+                                        .padding(vertical = 10.dp, horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(Icons.Default.History, null, tint = TextTertiary, modifier = Modifier.size(18.dp))
+                                    Text(term, color = TextPrimary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = TextTertiary,
+                                        modifier = Modifier.size(14.dp))
+                                }
+                                Divider(color = BorderDefault, thickness = 0.5.dp)
+                            }
+                        }
+                    } else {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.Default.Search, null, tint = TextTertiary, modifier = Modifier.size(64.dp))
+                                Spacer(Modifier.height(12.dp))
+                                Text("Type to search", color = TextTertiary, style = MaterialTheme.typography.titleMedium)
+                            }
+                        }
                     }
                 }
                 results.channels.isEmpty() && results.movies.isEmpty() && results.series.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -164,7 +211,12 @@ fun SearchScreen(
                     }
                 }
                 else -> {
-                    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .dylandosFocusGroup(trapExit = false),
+                        contentPadding = PaddingValues(vertical = 8.dp)
+                    ) {
                         val showChannels = selectedTab == 0 || selectedTab == 1
                         val showMovies   = selectedTab == 0 || selectedTab == 2
                         val showSeries   = selectedTab == 0 || selectedTab == 3
@@ -172,7 +224,12 @@ fun SearchScreen(
                         if (showChannels && results.channels.isNotEmpty()) {
                             item { SearchSectionHeader(label = "Live TV (${results.channels.size})", icon = Icons.Default.Tv, iconTint = Accent) }
                             items(results.channels, key = { "ch_${it.streamId}" }) { ch ->
-                                ChannelResultRow(channel = ch) {
+                                ChannelResultRow(
+                                    channel = ch,
+                                    isFavorite = "live:${ch.streamId}" in favorites,
+                                    onToggleFavorite = { viewModel.toggleFavorite(ch.streamId, "live", ch.name) },
+                                    onAddToList = { pendingListItem = PendingListItem(ch.streamId, "live", ch.name, ch.streamIcon) }
+                                ) {
                                     viewModel.prepareChannelPlayback(ch)
                                     navController.navigate(
                                         Screen.Player.createRoute("live", ch.streamId.toString(), "ts")
@@ -183,24 +240,31 @@ fun SearchScreen(
                         if (showMovies && results.movies.isNotEmpty()) {
                             item { SearchSectionHeader(label = "Movies (${results.movies.size})", icon = Icons.Default.Movie, iconTint = StatusSuccess) }
                             items(results.movies, key = { "mv_${it.streamId}" }) { movie ->
-                                MovieResultRow(movie = movie) {
-                                    navController.navigate(viewModel.playerRouteVod(movie))
+                                MovieResultRow(
+                                    movie = movie,
+                                    isFavorite = "vod:${movie.streamId}" in favorites,
+                                    onToggleFavorite = { viewModel.toggleFavorite(movie.streamId, "vod", movie.name) },
+                                    onAddToList = { pendingListItem = PendingListItem(movie.streamId, "vod", movie.name, movie.streamIcon) }
+                                ) {
+                                    // Stash the search hit so MovieDetail never depends on full-catalog cache.
+                                    viewModel.prepareMovieDetail(movie)
+                                    navController.navigate(Screen.MovieDetail.createRoute(movie.streamId))
                                 }
                             }
                         }
                         if (showSeries && results.series.isNotEmpty()) {
                             item { SearchSectionHeader(label = "Series (${results.series.size})", icon = Icons.Default.Theaters, iconTint = StatusInfo) }
                             items(results.series, key = { "sr_${it.seriesId}" }) { s ->
-                                SeriesResultRow(series = s) {
-                                    viewModel.openSeriesInPlayer(
-                                        s,
-                                        onRoute = { navController.navigate(it) },
-                                        onFailure = {
-                                            scope.launch {
-                                                snackbarHostState.showSnackbar("Could not open this series. Try from the TV Series section.")
-                                            }
-                                        }
-                                    )
+                                SeriesResultRow(
+                                    series = s,
+                                    isFavorite = "series:${s.seriesId}" in favorites,
+                                    onToggleFavorite = { viewModel.toggleFavorite(s.seriesId, "series", s.name) },
+                                    onAddToList = { pendingListItem = PendingListItem(s.seriesId, "series", s.name, s.cover) }
+                                ) {
+                                    // Open Series detail with full Xtream metadata (plot/cast/seasons).
+                                    // Prefer SeriesDetail route over Series grid + pending-open race.
+                                    viewModel.setAutoOpenSeries(s)
+                                    navController.navigate(Screen.SeriesDetail.createRoute(s.seriesId))
                                 }
                             }
                         }
@@ -214,6 +278,24 @@ fun SearchScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(16.dp)
+        )
+    }
+    pendingListItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingListItem = null },
+            title = { Text("Add to My List") },
+            text = {
+                if (customLists.isEmpty()) Text("Create a list from My Lists first.")
+                else Column {
+                    customLists.forEach { list ->
+                        TextButton(onClick = {
+                            viewModel.addToCustomList(list.id, item.id, item.type, item.title, item.artwork)
+                            pendingListItem = null
+                        }) { Text(list.name) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { pendingListItem = null }) { Text("Cancel") } }
         )
     }
 }
@@ -232,7 +314,7 @@ private fun SearchSectionHeader(label: String, icon: androidx.compose.ui.graphic
 }
 
 @Composable
-private fun ChannelResultRow(channel: XtreamChannel, onClick: () -> Unit) {
+private fun ChannelResultRow(channel: XtreamChannel, isFavorite: Boolean, onToggleFavorite: () -> Unit, onAddToList: () -> Unit, onClick: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     Row(
@@ -240,6 +322,13 @@ private fun ChannelResultRow(channel: XtreamChannel, onClick: () -> Unit) {
             .fillMaxWidth()
             .background(if (isFocused) FocusBgStrong else Color.Transparent)
             .then(if (isFocused) Modifier.border(1.dp, Accent) else Modifier)
+            .onKeyEvent { event ->
+                when {
+                    event.isRemoteConfirmKey() -> { onClick(); true }
+                    event.type == KeyEventType.KeyUp && event.key == Key.Menu -> { onToggleFavorite(); true }
+                    else -> false
+                }
+            }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .focusable(interactionSource = interactionSource)
             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -259,19 +348,33 @@ private fun ChannelResultRow(channel: XtreamChannel, onClick: () -> Unit) {
                 Text("LIVE", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
             }
         }
-        Icon(Icons.Default.PlayArrow, null, tint = if (isFocused) Accent else TextTertiary, modifier = Modifier.size(20.dp))
+        Icon(Icons.Default.Info, null, tint = if (isFocused) Accent else TextTertiary, modifier = Modifier.size(20.dp))
+        FavoriteAction(isFavorite, onToggleFavorite)
+        ListAction(onAddToList)
     }
 }
 
 @Composable
-private fun MovieResultRow(movie: XtreamMovie, onClick: () -> Unit) {
+private fun MovieResultRow(movie: XtreamMovie, isFavorite: Boolean, onToggleFavorite: () -> Unit, onAddToList: () -> Unit, onClick: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
+    val metaBits = buildList {
+        add("Movie")
+        movie.rating5Based.takeIf { it > 0.0 }?.let { add("%.1f★".format(it * 2)) }
+        movie.containerExtension?.takeIf { it.isNotBlank() }?.let { add(it.uppercase()) }
+    }.joinToString(" • ")
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(if (isFocused) FocusBgStrong else Color.Transparent)
             .then(if (isFocused) Modifier.border(1.dp, Accent) else Modifier)
+            .onKeyEvent { event ->
+                when {
+                    event.isRemoteConfirmKey() -> { onClick(); true }
+                    event.type == KeyEventType.KeyUp && event.key == Key.Menu -> { onToggleFavorite(); true }
+                    else -> false
+                }
+            }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .focusable(interactionSource = interactionSource)
             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -283,19 +386,29 @@ private fun MovieResultRow(movie: XtreamMovie, onClick: () -> Unit) {
         }
         Column(Modifier.weight(1f)) {
             Text(movie.name, color = if (isFocused) AccentBright else TextPrimary, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (movie.rating5Based > 0.0) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Icon(Icons.Default.Star, null, tint = Color(0xFFFFC107), modifier = Modifier.size(12.dp))
-                    Text("%.1f".format(movie.rating5Based * 2), color = Color(0xFFFFC107), style = MaterialTheme.typography.labelSmall)
-                }
-            }
+            Text(
+                metaBits,
+                color = TextTertiary,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                "OK → full details (plot, cast, rating)",
+                color = if (isFocused) Accent else TextTertiary,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
-        Icon(Icons.Default.PlayArrow, null, tint = if (isFocused) Accent else TextTertiary, modifier = Modifier.size(20.dp))
+        Icon(Icons.Default.Info, null, tint = if (isFocused) Accent else TextTertiary, modifier = Modifier.size(20.dp))
+        FavoriteAction(isFavorite, onToggleFavorite)
+        ListAction(onAddToList)
     }
 }
 
 @Composable
-private fun SeriesResultRow(series: XtreamSeries, onClick: () -> Unit) {
+private fun SeriesResultRow(series: XtreamSeries, isFavorite: Boolean, onToggleFavorite: () -> Unit, onAddToList: () -> Unit, onClick: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     Row(
@@ -303,6 +416,13 @@ private fun SeriesResultRow(series: XtreamSeries, onClick: () -> Unit) {
             .fillMaxWidth()
             .background(if (isFocused) FocusBgStrong else Color.Transparent)
             .then(if (isFocused) Modifier.border(1.dp, Accent) else Modifier)
+            .onKeyEvent { event ->
+                when {
+                    event.isRemoteConfirmKey() -> { onClick(); true }
+                    event.type == KeyEventType.KeyUp && event.key == Key.Menu -> { onToggleFavorite(); true }
+                    else -> false
+                }
+            }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .focusable(interactionSource = interactionSource)
             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -314,11 +434,45 @@ private fun SeriesResultRow(series: XtreamSeries, onClick: () -> Unit) {
         }
         Column(Modifier.weight(1f)) {
             Text(series.name, color = if (isFocused) AccentBright else TextPrimary, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (series.genre != null) {
-                Text(series.genre, color = TextTertiary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+            Text(
+                buildList {
+                    add("Series")
+                    series.genre?.takeIf { it.isNotBlank() }?.let { add(it) }
+                }.joinToString(" • "),
+                color = TextTertiary,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                "OK → full details (plot, cast, seasons)",
+                color = if (isFocused) Accent else TextTertiary,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
-        Icon(Icons.Default.PlayArrow, null, tint = if (isFocused) Accent else TextTertiary, modifier = Modifier.size(20.dp))
+        Icon(Icons.Default.Info, null, tint = if (isFocused) Accent else TextTertiary, modifier = Modifier.size(20.dp))
+        FavoriteAction(isFavorite, onToggleFavorite)
+        ListAction(onAddToList)
+    }
+}
+
+@Composable
+private fun FavoriteAction(isFavorite: Boolean, onToggleFavorite: () -> Unit) {
+    IconButton(onClick = onToggleFavorite) {
+        Icon(
+            imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+            contentDescription = if (isFavorite) "Remove from Favorites" else "Add to Favorites",
+            tint = if (isFavorite) StatusError else TextSecondary
+        )
+    }
+}
+
+@Composable
+private fun ListAction(onAddToList: () -> Unit) {
+    IconButton(onClick = onAddToList) {
+        Icon(Icons.Default.PlaylistAdd, contentDescription = "Add to My List", tint = TextSecondary)
     }
 }
 

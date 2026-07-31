@@ -5,6 +5,7 @@ import com.dylandos.iptv.ultimate.data.db.entity.WatchHistoryEntity
 import com.dylandos.iptv.ultimate.data.model.Episode
 import com.dylandos.iptv.ultimate.data.model.XtreamSeries
 import com.dylandos.iptv.ultimate.data.model.XtreamSeriesInfo
+import com.dylandos.iptv.ultimate.data.network.PendingSeriesPlaybackContext
 import com.dylandos.iptv.ultimate.data.network.XtreamRepository
 import com.dylandos.iptv.ultimate.data.util.episodesForSeasonRaw
 import com.dylandos.iptv.ultimate.data.util.firstSelectableSeasonNumber
@@ -33,6 +34,14 @@ suspend fun buildSeriesPlayerRoute(
         if (epTitle.isNotBlank()) append(" \u2013 $epTitle")
     }
     xtreamRepository.pendingStreamTitle = displayTitle
+    xtreamRepository.pendingSeriesPlaybackContext = PendingSeriesPlaybackContext(
+        episodeId = picked.id,
+        seriesId = series.seriesId,
+        seriesName = series.name,
+        seasonNumber = picked.season,
+        episodeNumber = picked.episodeNum,
+        episodeTitle = picked.title
+    )
     return Screen.Player.createRoute(
         "series",
         picked.id,

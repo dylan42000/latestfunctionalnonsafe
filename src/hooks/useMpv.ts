@@ -101,6 +101,8 @@ export function useMpv() {
   // Stable ref so async event handlers don't close over stale state
   const stateRef = useRef(state);
   stateRef.current = state;
+  // Cancels stale live loads from rapid channel zaps
+  const loadGenRef = useRef(0);
 
   // ─── Listen to MPV events from main process ────────────────────────────────
   useEffect(() => {
@@ -276,20 +278,29 @@ export function useMpv() {
 
   const loadLiveStream = useCallback(async (url: string) => {
     if (!window.electronAPI) return;
+    const loadGen = ++loadGenRef.current;
     try {
       await window.electronAPI.invoke('mpv:load-live', {
         url,
         settings: {
           liveBufferPreset: settings.liveBufferPreset,
           hardwareDecode: settings.hardwareDecode,
+          liveTimeshiftEnabled: settings.liveTimeshiftEnabled !== false,
           audioOffsetMs: settings.audioOffsetMs,
+          subtitleFontSize: settings.subtitleFontSize,
+          subtitleFontColor: settings.subtitleFontColor,
+          subtitleOutlineWidth: settings.subtitleOutlineWidth,
+          subtitleBackgroundOpacity: settings.subtitleBackgroundOpacity,
           mpvHwdecMode: (settings as any).mpvHwdecMode,
           mpvScaler: (settings as any).mpvScaler,
           mpvDeinterlace: (settings as any).mpvDeinterlace,
           mpvVoiceAmplify: (settings as any).mpvVoiceAmplify,
         },
       });
+      // Stale zap — a newer loadLiveStream won the race
+      if (loadGen !== loadGenRef.current) return;
     } catch (err: any) {
+      if (loadGen !== loadGenRef.current) return;
       const message = err?.message || 'Failed to load live stream in MPV';
       setState(prev => ({
         ...prev,
@@ -311,6 +322,9 @@ export function useMpv() {
           hardwareDecode: settings.hardwareDecode,
           audioOffsetMs: settings.audioOffsetMs,
           subtitleFontSize: settings.subtitleFontSize,
+          subtitleFontColor: settings.subtitleFontColor,
+          subtitleOutlineWidth: settings.subtitleOutlineWidth,
+          subtitleBackgroundOpacity: settings.subtitleBackgroundOpacity,
           mpvHwdecMode: (settings as any).mpvHwdecMode,
           mpvScaler: (settings as any).mpvScaler,
           mpvDeinterlace: (settings as any).mpvDeinterlace,

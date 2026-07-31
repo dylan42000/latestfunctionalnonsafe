@@ -46,10 +46,17 @@ export interface XtreamCategory {
 export interface XtreamChannel {
   num: number;
   name: string;
+  stream_display_name?: string;
+  display_name?: string;
+  tvg_name?: string;
+  channel_name?: string;
   stream_type: string;
   stream_id: number;
   stream_icon: string;
   epg_channel_id: string | null;
+  tvg_id?: string | null;
+  xmltv_id?: string | null;
+  channel_id?: string | number | null;
   added: string;
   category_id: string;
   category_ids: number[];

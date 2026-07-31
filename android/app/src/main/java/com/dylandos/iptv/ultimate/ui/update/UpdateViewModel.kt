@@ -2,6 +2,7 @@ package com.dylandos.iptv.ultimate.ui.update
 
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -9,6 +10,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -16,6 +19,7 @@ import com.dylandos.iptv.ultimate.data.model.UpdateInfo
 import com.dylandos.iptv.ultimate.data.network.UpdateChecker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +29,7 @@ import timber.log.Timber
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 /**
@@ -61,6 +66,9 @@ class UpdateViewModel @Inject constructor(
     private var downloadId: Long = -1L
     private var downloadReceiver: BroadcastReceiver? = null
     private var lastCheckElapsedMs: Long = 0L
+    // AtomicBoolean ensures only one coroutine wins the race to handle download completion
+    // (both the polling loop and the BroadcastReceiver can fire at almost the same time).
+    private val completionHandled = AtomicBoolean(false)
 
     companion object {
         private const val CHECK_COOLDOWN_MS = 15 * 60 * 1000L
@@ -89,6 +97,7 @@ class UpdateViewModel @Inject constructor(
     /** User tapped "Update Now" — start the APK download. */
     fun startDownload(info: UpdateInfo) {
         unregisterReceiver()
+        completionHandled.set(false)
         _state.value = UpdateState.Downloading(info, 0)
         downloadId = updateChecker.enqueueDownload(context, info.apkUrl, info.versionName)
         registerCompletionReceiver(info)
@@ -105,13 +114,19 @@ class UpdateViewModel @Inject constructor(
                     }
                     when (snapshot.status) {
                         DownloadManager.STATUS_FAILED -> {
-                            _state.value = UpdateState.Error("Download failed. Check your connection.")
+                            postError("Download failed. Check your connection and retry.")
                             unregisterReceiver()
                         }
                         DownloadManager.STATUS_SUCCESSFUL -> {
-                            // Receiver will handle this — just update progress to 100
+                            // Fail-safe: handle completion from polling too, not only broadcast receiver.
                             _state.value = (_state.value as? UpdateState.Downloading)?.copy(progressPct = 100)
                                 ?: _state.value
+                            // SHA-256 of a 50 MB APK must NOT run on the Main thread — dispatch to IO.
+                            viewModelScope.launch(Dispatchers.IO) {
+                                if (!tryHandleDownloadCompletion(info)) {
+                                    Timber.w("OTA: completion pending after STATUS_SUCCESSFUL (uri not ready yet)")
+                                }
+                            }
                         }
                         else -> {
                             _state.value = UpdateState.Downloading(info, pct)
@@ -136,21 +151,33 @@ class UpdateViewModel @Inject constructor(
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(permissionIntent)
-                _state.value = UpdateState.Error(
-                    "Allow 'Install unknown apps' for DYLANDOS IPTV, then tap Install Now again."
-                )
+                postError("Allow 'Install unknown apps' for DYLANDOS IPTV, then tap Install Now again.")
                 return
             }
 
             val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
-                data = uri
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                clipData = ClipData.newRawUri("update_apk", uri)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(intent)
+
+            val started = runCatching {
+                context.startActivity(intent)
+            }
+            if (started.isFailure) {
+                // Fire OS fallback: some devices respond better to ACTION_VIEW install intents.
+                val fallback = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    clipData = ClipData.newRawUri("update_apk", uri)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(fallback)
+            }
         } catch (e: Exception) {
             Timber.e(e, "Failed to launch installer")
-            _state.value = UpdateState.Error("Could not launch installer: ${e.message}")
+            postError("Could not launch installer: ${e.message}")
         }
     }
 
@@ -159,34 +186,23 @@ class UpdateViewModel @Inject constructor(
             override fun onReceive(ctx: Context, intent: Intent) {
                 val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
                 if (id != downloadId) return
-                val uri = updateChecker.getDownloadUri(context, downloadId)
-                if (uri != null) {
-                    // Convert DownloadManager content:// URI to FileProvider URI for install
-                    val apkFile = getDownloadedFile(info.versionName)
-                    if (apkFile != null && !verifySha256IfProvided(apkFile, info.sha256)) {
-                        _state.value = UpdateState.Error("Downloaded APK failed integrity check. Please retry update.")
-                        unregisterReceiver()
-                        return
+                // BroadcastReceiver.onReceive() runs on the main thread.
+                // SHA-256 verification reads 50 MB+ — MUST be on an IO coroutine.
+                viewModelScope.launch(Dispatchers.IO) {
+                    if (!tryHandleDownloadCompletion(info)) {
+                        Timber.w("OTA: receiver fired but local download URI/file not ready yet")
                     }
-                    val fileUri = if (apkFile != null) {
-                        FileProvider.getUriForFile(
-                            context,
-                            "${context.packageName}.fileprovider",
-                            apkFile
-                        )
-                    } else uri
-                    _state.value = UpdateState.ReadyToInstall(info, fileUri)
-                } else {
-                    _state.value = UpdateState.Error("Download completed but file not found.")
                 }
-                unregisterReceiver()
             }
         }
         val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(downloadReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            context.registerReceiver(downloadReceiver, filter)
+        downloadReceiver?.let { receiver ->
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
         }
     }
 
@@ -195,6 +211,65 @@ class UpdateViewModel @Inject constructor(
         val safeVersionName = versionName.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val file = File(dir, "dylandos-iptv-${safeVersionName}.apk")
         return if (file.exists()) file else null
+    }
+
+    private fun tryHandleDownloadCompletion(info: UpdateInfo): Boolean {
+        // compareAndSet(false, true) returns true only once across all concurrent callers.
+        if (!completionHandled.compareAndSet(false, true)) return true
+
+        val uri = updateChecker.getDownloadUri(context, downloadId)
+        val apkFile = getDownloadedFile(info.versionName)
+        if (uri == null && apkFile == null) {
+            // Reset to false so the background loop can try again in 1 second
+            completionHandled.set(false) 
+            return false
+        }
+        
+        // (We removed the broken `completionHandled = true` line because the 
+        // compareAndSet check at the top of the function already sets it to true!)
+
+        if (apkFile != null) {
+            if (!verifyFileSizeIfProvided(apkFile, info.apkSize)) {
+                postError("Downloaded APK size mismatch. Please retry update.")
+                unregisterReceiver()
+                return true
+            }
+            if (!verifySha256IfProvided(apkFile, info.sha256)) {
+                postError("Downloaded APK failed SHA-256 verification. Please retry update.")
+                unregisterReceiver()
+                return true
+            }
+        }
+
+        val installUri = when {
+            apkFile != null -> {
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    apkFile
+                )
+            }
+            uri != null -> uri
+            else -> {
+                postError("Download completed but installer file could not be resolved.")
+                unregisterReceiver()
+                return true
+            }
+        }
+
+        _state.value = UpdateState.ReadyToInstall(info, installUri)
+        unregisterReceiver()
+        return true
+    }
+
+    private fun verifyFileSizeIfProvided(file: File, expectedSizeBytes: Long?): Boolean {
+        if (expectedSizeBytes == null || expectedSizeBytes <= 0L) return true
+        val actual = file.length()
+        val matches = actual == expectedSizeBytes
+        if (!matches) {
+            Timber.e("OTA size mismatch: expected=%d actual=%d", expectedSizeBytes, actual)
+        }
+        return matches
     }
 
     private fun verifySha256IfProvided(file: File, expectedSha256: String?): Boolean {
@@ -225,6 +300,13 @@ class UpdateViewModel @Inject constructor(
         downloadReceiver?.let {
             try { context.unregisterReceiver(it) } catch (_: Exception) {}
             downloadReceiver = null
+        }
+    }
+
+    private fun postError(message: String) {
+        _state.value = UpdateState.Error(message)
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
         }
     }
 

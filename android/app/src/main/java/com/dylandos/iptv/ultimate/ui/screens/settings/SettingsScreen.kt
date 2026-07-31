@@ -6,7 +6,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
@@ -29,6 +28,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
+import com.dylandos.iptv.ultimate.ui.focus.FirestickKeyMap
+import com.dylandos.iptv.ultimate.ui.focus.isRemoteConfirmKey
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -36,6 +37,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.app.Activity
@@ -58,18 +60,20 @@ import androidx.compose.foundation.lazy.items
 import com.dylandos.iptv.ultimate.ui.theme.*
 import com.dylandos.iptv.ultimate.data.model.SavedAccount
 import com.dylandos.iptv.ultimate.ui.components.tvButtonFocusable
+import com.dylandos.iptv.ultimate.ui.focus.dylandosFocusGroup
 import com.dylandos.iptv.ultimate.ui.focus.dylandosFocusable
 import com.dylandos.iptv.ultimate.BuildConfig
+import com.dylandos.iptv.ultimate.data.util.StorageDetector
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.videolan.libvlc.LibVLC
 
 /**
  * DYLANDOS IPTV ULTIMATE — Full Settings Screen
  *
  * Tabs (D-pad navigable via ScrollableTabRow):
- *   0 Account  1 Playback  2 EPG  3 Appearance  4 Subtitles  5 System  6 Performance  7 About
+ *   0 Account  1 Playback  2 Filter  3 EPG  4 Appearance  5 Subtitles  6 System  7 LibVLC
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun SettingsScreen(
     navController: NavController,
@@ -80,15 +84,47 @@ fun SettingsScreen(
 
     var selectedTab by remember { mutableIntStateOf(0) }
 
-    val tabLabels = listOf("Account", "Playback", "EPG", "Appearance", "Subtitles", "System", "LibVLC", "Performance", "DVR", "Categories", "Parental", "About", "Filter")
+    val tabLabels = listOf("Account", "Playback", "Filter", "EPG", "Appearance", "Subtitles", "System", "LibVLC", "Performance", "DVR", "Categories", "Parental", "About")
     val tabCount  = tabLabels.size
     val tabFocusRequesters = remember(tabCount) { List(tabCount) { FocusRequester() } }
     val tabInteractions    = remember(tabCount) { List(tabCount) { MutableInteractionSource() } }
+    val contentFocusRequester = remember { FocusRequester() }
+
+    // AUTO-FOCUS FIX: Without this, D-pad focus starts in an undefined position on
+    // Settings entry, making the tab bar unresponsive until the user manually tabs to it.
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(150)
+        runCatching { tabFocusRequesters[0].requestFocus() }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgBase)
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.DirectionRight -> {
+                        if (selectedTab >= tabCount - 3 && selectedTab < tabCount - 1) {
+                            selectedTab += 1
+                            runCatching { tabFocusRequesters[selectedTab].requestFocus() }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Key.DirectionLeft -> {
+                        if (selectedTab > tabCount - 3 && selectedTab <= tabCount - 1) {
+                            selectedTab -= 1
+                            runCatching { tabFocusRequesters[selectedTab].requestFocus() }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    else -> false
+                }
+            }
+            .dylandosScreenBackground()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
 
@@ -96,7 +132,13 @@ fun SettingsScreen(
             TopAppBar(
                 title = { Text("Settings", fontWeight = FontWeight.Bold, color = TextPrimary) },
                 navigationIcon = {
-                    SettingsIconBtn(onClick = { navController.popBackStack() }, label = "Back") {
+                    // Not D-pad focusable — Back remote key / system back exits.
+                    // Prevents Right-from-last-tab escaping into Back → finish.
+                    SettingsIconBtn(
+                        onClick = { navController.popBackStack() },
+                        label = "Back",
+                        focusable = false
+                    ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Accent)
                     }
                 },
@@ -111,7 +153,8 @@ fun SettingsScreen(
                 containerColor = BgSurface2,
                 contentColor = Accent,
                 edgePadding = 8.dp,
-                modifier = Modifier.focusGroup()
+                // Soft group: restores last tab; Phase A key handlers still own L/R/Down edges.
+                modifier = Modifier.dylandosFocusGroup(trapExit = false)
             ) {
                 tabLabels.forEachIndexed { index, label ->
                     val tabFocused by tabInteractions[index].collectIsFocusedAsState()
@@ -130,15 +173,27 @@ fun SettingsScreen(
                                         if (index > 0) {
                                             selectedTab = index - 1
                                             runCatching { tabFocusRequesters[index - 1].requestFocus() }
-                                            true
-                                        } else false
+                                        }
+                                        true // Always consume at the left edge so focus never escapes the tab row
                                     }
                                     Key.DirectionRight -> {
                                         if (index < tabCount - 1) {
                                             selectedTab = index + 1
                                             runCatching { tabFocusRequesters[index + 1].requestFocus() }
-                                            true
-                                        } else false
+                                        } else {
+                                            // Last tab: exit into content — never escape to Back/finish.
+                                            runCatching { contentFocusRequester.requestFocus() }
+                                        }
+                                        true
+                                    }
+                                    Key.DirectionDown -> {
+                                        // Exit Down into tab content — never Up/Right to Back.
+                                        runCatching { contentFocusRequester.requestFocus() }
+                                        true
+                                    }
+                                    Key.DirectionCenter, Key.Enter -> {
+                                        selectedTab = index
+                                        true
                                     }
                                     else -> false
                                 }
@@ -148,20 +203,34 @@ fun SettingsScreen(
             }
 
             // ── Tab content ────────────────────────────────────────────────────
-            when (selectedTab) {
-                0  -> AccountTab(state, viewModel, navController, keyboardController)
-                1  -> PlaybackTab(state, viewModel)
-                2  -> EpgTab(state, viewModel)
-                3  -> AppearanceTab(state, viewModel)
-                4  -> SubtitlesTab(state, viewModel)
-                5  -> SystemTab(state, viewModel)
-                6  -> LibVlcTab(state, viewModel)
-                7  -> PerformanceTab(state, viewModel)
-                8  -> DvrSettingsTab(state, viewModel)
-                9  -> CategoriesTab(state, viewModel)
-                10 -> ParentalTab(state, viewModel)
-                11 -> AboutTab()
-                12 -> ContentFilterTab(state, viewModel)
+            // focusable() so contentFocusRequester.requestFocus() from the tab row
+            // succeeds (a plain Box is not a focus target — focus was escaping to Back).
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .focusRequester(contentFocusRequester)
+                    .focusable()
+                    .focusProperties {
+                        up = FocusRequester.Cancel
+                    }
+                    .dylandosFocusGroup(trapExit = false)
+            ) {
+                when (selectedTab) {
+                    0  -> AccountTab(state, viewModel, navController, keyboardController)
+                    1  -> PlaybackTab(state, viewModel)
+                    2  -> ContentFilterTab(state, viewModel)
+                    3  -> EpgTab(state, viewModel)
+                    4  -> AppearanceTab(state, viewModel)
+                    5  -> SubtitlesTab(state, viewModel)
+                    6  -> SystemTab(state, viewModel)
+                    7  -> LibVlcTab(state, viewModel)
+                    8  -> PerformanceTab(state, viewModel)
+                    9  -> DvrSettingsTab(state, viewModel)
+                    10 -> CategoriesTab(state, viewModel)
+                    11 -> ParentalTab(state, viewModel)
+                    12 -> AboutTab()
+                }
             }
         }
     }
@@ -186,7 +255,7 @@ private fun AccountTab(
             selectedTabIndex = accountSubTab,
             containerColor = BgSurface3,
             contentColor = Accent,
-            modifier = Modifier.focusGroup()
+            modifier = Modifier.dylandosFocusGroup(trapExit = false)
         ) {
             subTabs.forEachIndexed { i, label ->
                 Tab(
@@ -327,10 +396,12 @@ private fun AccountSwitcherSubTab(
                     account = account,
                     isActive = isActive,
                     onSwitch = {
-                        viewModel.switchToAccount(account)
-                        // Navigate to main screen after switching
-                        navController.navigate(com.dylandos.iptv.ultimate.ui.navigation.Screen.Home.route) {
-                            popUpTo(com.dylandos.iptv.ultimate.ui.navigation.Screen.Home.route) { inclusive = true }
+                        viewModel.switchToAccount(account) { switched ->
+                            if (switched) {
+                                navController.navigate(com.dylandos.iptv.ultimate.ui.navigation.Screen.Home.route) {
+                                    popUpTo(com.dylandos.iptv.ultimate.ui.navigation.Screen.Home.route) { inclusive = true }
+                                }
+                            }
                         }
                     }
                 )
@@ -738,6 +809,8 @@ private fun AccountEditorDialog(
     onSave: (com.dylandos.iptv.ultimate.data.model.SavedAccount) -> Unit,
     onCancel: () -> Unit
 ) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     var nickname     by remember { mutableStateOf(account.nickname) }
     var serverUrl    by remember { mutableStateOf(account.serverUrl) }
     var username     by remember { mutableStateOf(account.username) }
@@ -873,7 +946,11 @@ private fun AccountEditorDialog(
                         keyboardType = KeyboardType.Password,
                         imeAction = ImeAction.Done
                     ),
-                    keyboardActions = KeyboardActions(onDone = { saveFR.requestFocus() }),
+                    keyboardActions = KeyboardActions(onDone = {
+                        keyboardController?.hide()
+                        focusManager.clearFocus(force = true)
+                        saveFR.requestFocus()
+                    }),
                     colors = accountFieldColors()
                 )
 
@@ -990,6 +1067,8 @@ private fun AccountEditorDialog(
                     Button(
                         onClick = {
                             if (canSave) {
+                                keyboardController?.hide()
+                                focusManager.clearFocus(force = true)
                                 onSave(
                                     account.copy(
                                         nickname    = nickname.trim().ifBlank { username.trim() },
@@ -1015,6 +1094,8 @@ private fun AccountEditorDialog(
                             .onKeyEvent { event ->
                                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
                                 if ((event.key == Key.DirectionCenter || event.key == Key.Enter) && canSave) {
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus(force = true)
                                     onSave(
                                         account.copy(
                                             nickname    = nickname.trim().ifBlank { username.trim() },
@@ -1082,6 +1163,16 @@ private fun PlaybackTab(state: SettingsUiState, viewModel: SettingsViewModel) {
             selected = state.liveBufferPreset,
             labels = listOf("Low (1s)", "Medium (2s)", "High (4s)"),
             onSelect = viewModel::setLiveBufferPreset
+        )
+        SwitchRow(
+            "Live TV Pause & Rewind",
+            state.timeshiftEnabled,
+            viewModel::setTimeshiftEnabled
+        )
+        InfoCard(
+            "Smart Timeshift",
+            "Uses provider catch-up when available and a local disk-backed player buffer otherwise. " +
+                "FireStick media Rewind, Fast Forward, and Play/Pause keys are mapped directly."
         )
 
         SectionHeader("Reconnect")
@@ -1198,6 +1289,8 @@ private fun PlaybackTab(state: SettingsUiState, viewModel: SettingsViewModel) {
 
 @Composable
 private fun EpgTab(state: SettingsUiState, viewModel: SettingsViewModel) {
+    val epgUrlFocusRequester = remember { FocusRequester() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1222,6 +1315,30 @@ private fun EpgTab(state: SettingsUiState, viewModel: SettingsViewModel) {
         )
         SwitchRow("Show programme descriptions", state.epgShowDescriptions, viewModel::setEpgShowDescriptions)
         SwitchRow("Compact row mode", state.epgCompactMode, viewModel::setEpgCompactMode)
+
+        HorizontalDivider(color = BorderDefault)
+
+        SectionHeader("Third-party XMLTV")
+        SwitchRow(
+            "Use third-party EPG fallback",
+            state.epgThirdPartyEnabled,
+            viewModel::setEpgThirdPartyEnabled
+        )
+        SettingsTextField(
+            value = state.epgThirdPartyUrl,
+            onValueChange = viewModel::setEpgThirdPartyUrl,
+            label = "Fallback XMLTV URLs",
+            placeholder = SettingsViewModel.DEFAULT_THIRD_PARTY_EPG_URL,
+            focusRequester = epgUrlFocusRequester,
+            imeAction = ImeAction.Done,
+            keyboardType = KeyboardType.Uri,
+            singleLine = false,
+            minLines = 4,
+            maxLines = 6
+        )
+        TextButton(onClick = viewModel::resetEpgThirdPartyUrl) {
+            Text("Reset to curated fallback sources")
+        }
 
         HorizontalDivider(color = BorderDefault)
 
@@ -1525,8 +1642,7 @@ private fun SubtitlesTab(state: SettingsUiState, viewModel: SettingsViewModel) {
 
         InfoCard(
             "Subtitle settings",
-            "Font size, colour, and outline apply immediately to the next opened stream. " +
-            "Changes take effect when you start a new video — they do not apply to an already-playing stream."
+            "Font size, colour, outline, and background are applied to LibVLC and Media3 playback where supported."
         )
     }
 }
@@ -1868,15 +1984,24 @@ private fun buildDvrVolumeList(context: android.content.Context): List<DvrVolume
 private fun DvrStorageDriveRow(
     label: String,
     path: String,
-    onPick: () -> Unit
+    onPick: () -> Unit,
+    focusRequester: FocusRequester? = null,
+    isActive: Boolean = false
 ) {
     val di = remember { MutableInteractionSource() }
     val df by di.collectIsFocusedAsState()
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .focusable(interactionSource = di)
-            .then(if (df) Modifier.border(2.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
+            .then(
+                when {
+                    df -> Modifier.border(2.dp, Accent, RoundedCornerShape(8.dp))
+                    isActive -> Modifier.border(1.dp, StatusSuccess, RoundedCornerShape(8.dp))
+                    else -> Modifier
+                }
+            )
             .clickable(interactionSource = di, indication = null, onClick = onPick)
             .onKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
@@ -1885,7 +2010,11 @@ private fun DvrStorageDriveRow(
                     true
                 } else false
             },
-        color = if (df) Accent.copy(alpha = 0.10f) else BgSurface2,
+        color = when {
+            df -> Accent.copy(alpha = 0.10f)
+            isActive -> StatusSuccess.copy(alpha = 0.08f)
+            else -> BgSurface2
+        },
         shape = RoundedCornerShape(8.dp)
     ) {
         Row(
@@ -1896,11 +2025,16 @@ private fun DvrStorageDriveRow(
             Icon(
                 if (label.contains("USB", ignoreCase = true)) Icons.Default.UsbOff else Icons.Default.Storage,
                 null,
-                tint = Accent,
+                tint = if (isActive) StatusSuccess else Accent,
                 modifier = Modifier.size(20.dp)
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(label, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(label, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    if (isActive) {
+                        Text("ACTIVE", color = StatusSuccess, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                    }
+                }
                 Text(
                     path,
                     color = TextTertiary,
@@ -1920,10 +2054,19 @@ private fun DvrSettingsTab(state: SettingsUiState, viewModel: SettingsViewModel)
     val scope = rememberCoroutineScope()
 
     fun applyDvrPickedTreeUri(uri: android.net.Uri, resultData: Intent? = null) {
-        val base = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        val fromResult = resultData?.flags
-            ?.and(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-        val flags = if (fromResult != null && fromResult != 0) fromResult else base
+        val resultFlags = resultData?.flags ?: 0
+        val readFlag = if (resultFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        } else {
+            0
+        }
+        val writeFlag = if (resultFlags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0) {
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        } else {
+            0
+        }
+        val flags = (readFlag or writeFlag).takeIf { it != 0 }
+            ?: (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         runCatching { context.contentResolver.takePersistableUriPermission(uri, flags) }
         runCatching { viewModel.setDvrStoragePath(uri.toString()) }
     }
@@ -2016,7 +2159,11 @@ private fun DvrSettingsTab(state: SettingsUiState, viewModel: SettingsViewModel)
                         currentPath?.let {
                             // Pretty-print: show only the last 60 chars so it fits on screen
                             if (it.length > 60) "…" + it.takeLast(60) else it
-                        } ?: "${context.getExternalFilesDir(null)?.absolutePath ?: "/sdcard"}/DVR/",
+                        } ?: run {
+                            val externalBase = context.getExternalFilesDir(null)?.absolutePath
+                                ?: android.os.Environment.getExternalStorageDirectory().absolutePath
+                            "$externalBase/DVR/"
+                        },
                         color = TextTertiary,
                         fontSize = 11.sp,
                         maxLines = 2,
@@ -2047,6 +2194,23 @@ private fun DvrSettingsTab(state: SettingsUiState, viewModel: SettingsViewModel)
                     fontSize = 12.sp
                 )
             } else {
+                val preferredOtgIndex = volumes.indexOfFirst {
+                    !it.pathForDisplay.contains("/emulated/", ignoreCase = true)
+                }.takeIf { it >= 0 } ?: 0
+                val preferredUsbFr = remember { FocusRequester() }
+                // Prefer USB/OTG on tab open: autofocus + auto-persist (matches DvrStorageViewModel).
+                LaunchedEffect(volumes.map { it.pathForDisplay }) {
+                    val preferred = volumes.getOrNull(preferredOtgIndex) ?: return@LaunchedEffect
+                    val current = state.dvrStoragePath
+                    val preferredIsOtg = !preferred.pathForDisplay.contains("/emulated/", ignoreCase = true)
+                    if (preferredIsOtg && current != preferred.pathForDisplay) {
+                        viewModel.setDvrStoragePath(preferred.pathForDisplay)
+                    } else if (current.isNullOrBlank()) {
+                        viewModel.setDvrStoragePath(preferred.pathForDisplay)
+                    }
+                    delay(120)
+                    runCatching { preferredUsbFr.requestFocus() }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     volumes.forEachIndexed { index, entry ->
                         key(entry.pathForDisplay) {
@@ -2057,9 +2221,13 @@ private fun DvrSettingsTab(state: SettingsUiState, viewModel: SettingsViewModel)
                                 isOtg               -> "USB Drive ${index + 1} (OTG)"
                                 else                -> "Internal Storage"
                             }
+                            val isActive = state.dvrStoragePath == entry.pathForDisplay ||
+                                (state.dvrStoragePath.isNullOrBlank() && index == preferredOtgIndex)
                             DvrStorageDriveRow(
                                 label = displayLabel,
                                 path  = entry.pathForDisplay,
+                                focusRequester = if (index == preferredOtgIndex) preferredUsbFr else null,
+                                isActive = isActive,
                                 onPick = {
                                     // Directly apply the app-private path — no SAF required.
                                     viewModel.setDvrStoragePath(entry.pathForDisplay)
@@ -2290,14 +2458,15 @@ private fun DvrSettingsTab(state: SettingsUiState, viewModel: SettingsViewModel)
         // ── Live Storage Usage Bar ─────────────────────────────────────────────
         val storageStats = remember(state.dvrStoragePath) {
             try {
-                val externalDirs = context.getExternalFilesDirs(null)
-                val targetDir = externalDirs.filterNotNull().firstOrNull()
+                val targetDir = StorageDetector.findPreferredDvrBasePath(context, state.dvrStoragePath)
+                    ?: context.getExternalFilesDir(null)
                 if (targetDir != null) {
+                    if (!targetDir.exists()) targetDir.mkdirs()
                     val stat = android.os.StatFs(targetDir.absolutePath)
-                    val total = stat.totalBytes
-                    val free  = stat.freeBytes
+                    val total = maxOf(stat.totalBytes, targetDir.totalSpace)
+                    val free  = maxOf(stat.availableBytes, targetDir.usableSpace, targetDir.freeSpace)
                     val used  = total - free
-                    Triple(total, free, used)
+                    if (total > 0L && free >= 0L) Triple(total, free, used.coerceAtLeast(0L)) else null
                 } else null
             } catch (_: Exception) { null }
         }
@@ -2352,12 +2521,22 @@ private fun DvrSettingsTab(state: SettingsUiState, viewModel: SettingsViewModel)
                     }
                 }
             }
+        } else {
+            InfoCard(
+                "Storage Capacity",
+                "Fire OS is hiding exact capacity for this target. DVR will still prefer USB and verify the folder with a write test before each recording."
+            )
         }
 
         SliderRow("Storage quota (GB)", state.dvrStorageQuotaGb.toFloat(), 1f..100f, steps = 18) {
             viewModel.setDvrStorageQuota(it.toInt())
         }
         SwitchRow("Auto-delete completed recordings", state.dvrAutoDeleteCompleted, viewModel::setDvrAutoDelete)
+        InfoCard(
+            "Live Pause & Rewind",
+            "Enabled automatically for channels whose provider supports catch-up/archive. " +
+                "Press Pause to hold the current live position, or choose Restart to watch the current program from the beginning."
+        )
 
         SectionHeader("Quality")
         SegmentedPick(
@@ -2378,7 +2557,13 @@ private fun DvrSettingsTab(state: SettingsUiState, viewModel: SettingsViewModel)
 }
 
 // ── Tab: Categories ───────────────────────────────────────────────────────────
-
+//
+// OOM FIX: The previous implementation used Column + forEachIndexed inside a verticalScroll
+// container. With 500+ categories per section (×3 sections), that created 1500+ simultaneous
+// MutableInteractionSource + collectIsFocusedAsState() flow collectors, causing OOM/crash on
+// Firestick. The fix: use LazyColumn for the entire tab so category rows are rendered lazily
+// (only visible rows are in the composition tree). MutableInteractionSource is replaced with
+// a simple Modifier.onFocusChanged + local state for the D-pad focus ring.
 @Composable
 private fun CategoriesTab(state: SettingsUiState, viewModel: SettingsViewModel) {
     LaunchedEffect(Unit) {
@@ -2387,166 +2572,209 @@ private fun CategoriesTab(state: SettingsUiState, viewModel: SettingsViewModel) 
         }
     }
 
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
+            .padding(horizontal = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(vertical = 24.dp)
     ) {
-        InfoCard(
-            "Customize Your Categories",
-            "Toggle categories on or off per section. Hidden categories won't appear in the " +
-            "channel rail or category filter. Enable 'US/EN First' to pin American/English " +
-            "content categories at the top of each section automatically."
-        )
+        item {
+            InfoCard(
+                "Customize Your Categories",
+                "Toggle categories on or off per section. Hidden categories won't appear in the " +
+                "channel rail or category filter. Enable 'US/EN First' to pin American/English " +
+                "content categories at the top of each section automatically."
+            )
+        }
 
         if (state.categoriesLoading) {
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(color = Accent, modifier = Modifier.size(20.dp))
-                    Text("Loading categories from server...", color = TextSecondary)
+            item {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(color = Accent, modifier = Modifier.size(20.dp))
+                        Text("Loading categories from server...", color = TextSecondary)
+                    }
                 }
             }
         }
 
         // ── Live TV Categories ────────────────────────────────────────────────
-        SectionHeader("Live TV Categories")
-        SwitchRow("US / English channels first", state.usEnFirstLive, viewModel::setUsEnFirstLive)
+        item { Spacer(Modifier.height(8.dp)); SectionHeader("Live TV Categories") }
+        item { SwitchRow("US / English channels first", state.usEnFirstLive, viewModel::setUsEnFirstLive) }
         if (state.availableLiveCategories.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Show/hide categories:", color = TextSecondary, fontSize = 13.sp)
-                TextButton(onClick = { viewModel.resetHiddenLiveCategories() }) {
-                    Text("Show All", color = Accent, fontSize = 12.sp)
+            item {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Show/hide categories:", color = TextSecondary, fontSize = 13.sp)
+                    TextButton(onClick = { viewModel.resetHiddenLiveCategories() }) {
+                        Text("Show All", color = Accent, fontSize = 12.sp)
+                    }
                 }
             }
-            CategoryToggleList(
-                categories = state.availableLiveCategories,
-                hiddenIds  = state.hiddenLiveCategories,
-                onToggle   = { viewModel.toggleHiddenLiveCategory(it) }
-            )
+            items(
+                items = state.availableLiveCategories,
+                key = { cat -> "live_${cat.categoryId}" }
+            ) { cat ->
+                CategoryToggleRow(
+                    cat = cat,
+                    isVisible = cat.categoryId !in state.hiddenLiveCategories,
+                    isLast = cat == state.availableLiveCategories.last(),
+                    onToggle = { viewModel.toggleHiddenLiveCategory(cat.categoryId) }
+                )
+            }
         } else if (!state.categoriesLoading) {
-            Text("Connect to your server to load categories", color = TextTertiary, fontSize = 13.sp)
+            item { Text("Connect to your server to load categories", color = TextTertiary, fontSize = 13.sp) }
         }
 
-        HorizontalDivider(color = BorderDefault)
+        item { Spacer(Modifier.height(4.dp)); HorizontalDivider(color = BorderDefault) }
 
         // ── Movies Categories ─────────────────────────────────────────────────
-        SectionHeader("Movies Categories")
-        SwitchRow("US / English movies first", state.usEnFirstMovies, viewModel::setUsEnFirstMovies)
+        item { SectionHeader("Movies Categories") }
+        item { SwitchRow("US / English movies first", state.usEnFirstMovies, viewModel::setUsEnFirstMovies) }
         if (state.availableMovieCategories.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Show/hide categories:", color = TextSecondary, fontSize = 13.sp)
-                TextButton(onClick = { viewModel.resetHiddenMovieCategories() }) {
-                    Text("Show All", color = Accent, fontSize = 12.sp)
+            item {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Show/hide categories:", color = TextSecondary, fontSize = 13.sp)
+                    TextButton(onClick = { viewModel.resetHiddenMovieCategories() }) {
+                        Text("Show All", color = Accent, fontSize = 12.sp)
+                    }
                 }
             }
-            CategoryToggleList(
-                categories = state.availableMovieCategories,
-                hiddenIds  = state.hiddenMovieCategories,
-                onToggle   = { viewModel.toggleHiddenMovieCategory(it) }
-            )
+            items(
+                items = state.availableMovieCategories,
+                key = { cat -> "movie_${cat.categoryId}" }
+            ) { cat ->
+                CategoryToggleRow(
+                    cat = cat,
+                    isVisible = cat.categoryId !in state.hiddenMovieCategories,
+                    isLast = cat == state.availableMovieCategories.last(),
+                    onToggle = { viewModel.toggleHiddenMovieCategory(cat.categoryId) }
+                )
+            }
         }
 
-        HorizontalDivider(color = BorderDefault)
+        item { Spacer(Modifier.height(4.dp)); HorizontalDivider(color = BorderDefault) }
 
         // ── Series Categories ─────────────────────────────────────────────────
-        SectionHeader("Series / TV Shows Categories")
-        SwitchRow("US / English series first", state.usEnFirstSeries, viewModel::setUsEnFirstSeries)
+        item { SectionHeader("Series / TV Shows Categories") }
+        item { SwitchRow("US / English series first", state.usEnFirstSeries, viewModel::setUsEnFirstSeries) }
         if (state.availableSeriesCategories.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Show/hide categories:", color = TextSecondary, fontSize = 13.sp)
-                TextButton(onClick = { viewModel.resetHiddenSeriesCategories() }) {
-                    Text("Show All", color = Accent, fontSize = 12.sp)
+            item {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Show/hide categories:", color = TextSecondary, fontSize = 13.sp)
+                    TextButton(onClick = { viewModel.resetHiddenSeriesCategories() }) {
+                        Text("Show All", color = Accent, fontSize = 12.sp)
+                    }
                 }
             }
-            CategoryToggleList(
-                categories = state.availableSeriesCategories,
-                hiddenIds  = state.hiddenSeriesCategories,
-                onToggle   = { viewModel.toggleHiddenSeriesCategory(it) }
-            )
+            items(
+                items = state.availableSeriesCategories,
+                key = { cat -> "series_${cat.categoryId}" }
+            ) { cat ->
+                CategoryToggleRow(
+                    cat = cat,
+                    isVisible = cat.categoryId !in state.hiddenSeriesCategories,
+                    isLast = cat == state.availableSeriesCategories.last(),
+                    onToggle = { viewModel.toggleHiddenSeriesCategory(cat.categoryId) }
+                )
+            }
         }
+
+        item { Spacer(Modifier.height(16.dp)) }
     }
 }
 
+/**
+ * A single lazy category toggle row.
+ *
+ * Uses Modifier.onFocusChanged + a local Boolean instead of MutableInteractionSource +
+ * collectIsFocusedAsState(). This avoids creating a live Flow collector per row — critical
+ * when rendering 500+ items in a LazyColumn on a memory-constrained Firestick.
+ */
 @Composable
-private fun CategoryToggleList(
-    categories: List<com.dylandos.iptv.ultimate.data.model.XtreamCategory>,
-    hiddenIds: Set<String>,
-    onToggle: (String) -> Unit
+private fun CategoryToggleRow(
+    cat: com.dylandos.iptv.ultimate.data.model.XtreamCategory,
+    isVisible: Boolean,
+    isLast: Boolean,
+    onToggle: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(BgSurface2, RoundedCornerShape(12.dp))
-            .border(1.dp, BorderDefault, RoundedCornerShape(12.dp)),
-        verticalArrangement = Arrangement.spacedBy(0.dp)
-    ) {
-        categories.forEachIndexed { idx, cat ->
-            val isVisible = cat.categoryId !in hiddenIds
-            val isLast = idx == categories.size - 1
-            val rowInteraction = remember(cat.categoryId) { MutableInteractionSource() }
-            val rowFocused by rowInteraction.collectIsFocusedAsState()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusable(interactionSource = rowInteraction)
-                    .onKeyEvent { ev ->
-                        if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Enter || ev.key == Key.DirectionCenter)) {
-                            onToggle(cat.categoryId); true
-                        } else false
+    var isFocused by remember { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { isFocused = it.isFocused }
+                .focusable()
+                .onKeyEvent { ev ->
+                    when {
+                        ev.isRemoteConfirmKey() -> {
+                            onToggle()
+                            true
+                        }
+                        ev.type == KeyEventType.KeyDown && ev.key == FirestickKeyMap.MENU -> {
+                            onToggle()
+                            true
+                        }
+                        else -> false
                     }
-                    .clickable { onToggle(cat.categoryId) }
-                    .then(
-                        if (rowFocused) Modifier.background(Accent.copy(alpha = 0.14f))
-                            .border(1.dp, Accent.copy(alpha = 0.55f))
-                        else Modifier
-                    )
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                }
+                .clickable { onToggle() }
+                .then(
+                    if (isFocused) Modifier
+                        .background(Accent.copy(alpha = 0.14f))
+                        .border(1.dp, Accent.copy(alpha = 0.55f))
+                    else Modifier.background(BgSurface2)
+                )
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        if (isVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                        contentDescription = null,
-                        tint = if (isVisible) Accent else TextTertiary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        cat.categoryName,
-                        color = if (isVisible) TextPrimary else TextTertiary,
-                        fontSize = 13.sp
-                    )
-                }
-                Switch(
-                    checked = isVisible,
-                    onCheckedChange = { onToggle(cat.categoryId) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.Black,
-                        checkedTrackColor = Accent,
-                        uncheckedThumbColor = TextTertiary,
-                        uncheckedTrackColor = BgElevated
-                    )
+                Icon(
+                    if (isVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                    contentDescription = null,
+                    tint = if (isVisible) Accent else TextTertiary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    cat.categoryName,
+                    color = if (isVisible) TextPrimary else TextTertiary,
+                    fontSize = 13.sp
                 )
             }
-            if (!isLast) HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
+            Switch(
+                checked = isVisible,
+                onCheckedChange = { onToggle() },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.Black,
+                    checkedTrackColor = Accent,
+                    uncheckedThumbColor = TextTertiary,
+                    uncheckedTrackColor = BgElevated
+                )
+            )
         }
+        if (!isLast) HorizontalDivider(
+            color = BorderSubtle,
+            modifier = Modifier.padding(horizontal = 16.dp)
+        )
     }
 }
 
@@ -2762,16 +2990,132 @@ private fun ParentalTab(state: SettingsUiState, viewModel: SettingsViewModel) {
             }
         }
     }
-}
 
-// ── Tab: About ────────────────────────────────────────────────────────────────
+    if (state.parentalEnabled && state.parentalPin.isNotEmpty() && state.availableLiveCategories.isNotEmpty()) {
+        Text("Locked Live Categories (PIN to open)", fontWeight = FontWeight.SemiBold, color = TextPrimary)
+        Text(
+            "Lock adult or kids groups. Live TV asks for your PIN when opening a locked category.",
+            color = TextSecondary,
+            fontSize = 12.sp
+        )
+        state.availableLiveCategories.take(40).forEach { cat ->
+            val locked = cat.categoryId in state.lockedLiveCategories
+            val rowInteraction = remember { MutableInteractionSource() }
+            val rowFocused by rowInteraction.collectIsFocusedAsState()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(if (rowFocused) 2.dp else 0.dp, if (rowFocused) Accent else Color.Transparent, RoundedCornerShape(8.dp))
+                    .clickable(interactionSource = rowInteraction, indication = null) {
+                        viewModel.toggleLockedLiveCategory(cat.categoryId)
+                    }
+                    .focusable(interactionSource = rowInteraction)
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(cat.categoryName, color = TextPrimary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Switch(
+                    checked = locked,
+                    onCheckedChange = { viewModel.toggleLockedLiveCategory(cat.categoryId) },
+                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
+                )
+            }
+        }
+    }
+
+    if (state.parentalEnabled && state.parentalPin.isNotEmpty() && state.availableMovieCategories.isNotEmpty()) {
+        Spacer(Modifier.height(12.dp))
+        Text("Locked Movie Categories (PIN to open)", fontWeight = FontWeight.SemiBold, color = TextPrimary)
+        state.availableMovieCategories.take(40).forEach { cat ->
+            val locked = cat.categoryId in state.lockedMovieCategories
+            val rowInteraction = remember { MutableInteractionSource() }
+            val rowFocused by rowInteraction.collectIsFocusedAsState()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(if (rowFocused) 2.dp else 0.dp, if (rowFocused) Accent else Color.Transparent, RoundedCornerShape(8.dp))
+                    .clickable(interactionSource = rowInteraction, indication = null) {
+                        viewModel.toggleLockedMovieCategory(cat.categoryId)
+                    }
+                    .focusable(interactionSource = rowInteraction)
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(cat.categoryName, color = TextPrimary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Switch(
+                    checked = locked,
+                    onCheckedChange = { viewModel.toggleLockedMovieCategory(cat.categoryId) },
+                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
+                )
+            }
+        }
+    }
+
+    if (state.parentalEnabled && state.parentalPin.isNotEmpty() && state.availableSeriesCategories.isNotEmpty()) {
+        Spacer(Modifier.height(12.dp))
+        Text("Locked Series Categories (PIN to open)", fontWeight = FontWeight.SemiBold, color = TextPrimary)
+        state.availableSeriesCategories.take(40).forEach { cat ->
+            val locked = cat.categoryId in state.lockedSeriesCategories
+            val rowInteraction = remember { MutableInteractionSource() }
+            val rowFocused by rowInteraction.collectIsFocusedAsState()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(if (rowFocused) 2.dp else 0.dp, if (rowFocused) Accent else Color.Transparent, RoundedCornerShape(8.dp))
+                    .clickable(interactionSource = rowInteraction, indication = null) {
+                        viewModel.toggleLockedSeriesCategory(cat.categoryId)
+                    }
+                    .focusable(interactionSource = rowInteraction)
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(cat.categoryName, color = TextPrimary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Switch(
+                    checked = locked,
+                    onCheckedChange = { viewModel.toggleLockedSeriesCategory(cat.categoryId) },
+                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
+                )
+            }
+        }
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Text("Profiles (scopes My Lists)", fontWeight = FontWeight.SemiBold, color = TextPrimary)
+    Text("Switch profile to keep Kids / Default custom lists separate.", color = TextSecondary, fontSize = 12.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        state.profileIds.forEach { pid ->
+            FilterChip(
+                selected = pid == state.activeProfileId,
+                onClick = { viewModel.setActiveProfile(pid) },
+                label = { Text(pid) }
+            )
+        }
+    }
+    var newProfile by remember { mutableStateOf("") }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = newProfile,
+            onValueChange = { newProfile = it.take(24) },
+            label = { Text("New profile") },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(
+            onClick = { viewModel.addProfile(newProfile); newProfile = "" },
+            enabled = newProfile.isNotBlank()
+        ) { Text("Add") }
+    }
+}
 
 @Composable
 private fun AboutTab() {
-    // Safely get LibVLC version without crashing if native lib is unavailable
-    val vlcVersion = remember {
-        try { LibVLC.version() } catch (_: Exception) { "3.6.0" }
-    }
+    // Never call native LibVLC from composition without catching Throwable —
+    // UnsatisfiedLinkError is an Error (not Exception) and was killing the process
+    // when scrolling to the About tab on Firestick.
+    val vlcVersion = remember { "3.6.0" }
 
     Column(
         modifier = Modifier
@@ -2853,173 +3197,128 @@ private fun ContentFilterTab(
         scope.launch { viewModel.saveFilterSettings(updated) }
     }
 
+    val presets = com.dylandos.iptv.ultimate.data.filter.ContentFilterRepository.REGION_PRESETS
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        contentPadding = PaddingValues(vertical = 16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(vertical = 16.dp, horizontal = 2.dp)
     ) {
-        // ── Master toggle ─────────────────────────────────────────────────────
+        item { SectionHeader("Provider Category Filter") }
         item {
-            SectionHeader("Content Filtering")
+            FilterStatusCard(
+                enabled = filterSettings.isEnabled,
+                mode = filterSettings.mode,
+                allowCount = filterSettings.allowedPrefixes.size,
+                blockCount = filterSettings.blockedPrefixes.size
+            )
         }
         item {
             SwitchRow(
-                label   = "Enable content filtering",
+                label = "Enable category whitelist / blacklist",
                 checked = filterSettings.isEnabled
             ) { enabled ->
-                save(filterSettings.copy(isEnabled = enabled))
+                val base = if (enabled && filterSettings.allowedPrefixes.isEmpty()) {
+                    filterSettings.copy(
+                        isEnabled = true,
+                        mode = com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST,
+                        allowedPrefixes = com.dylandos.iptv.ultimate.data.filter.ContentFilterRepository.DEFAULT_EN_PREFIXES,
+                        blockedPrefixes = com.dylandos.iptv.ultimate.data.filter.ContentFilterRepository.DEFAULT_CLEANUP_BLOCKS,
+                        showUntagged = false
+                    )
+                } else {
+                    filterSettings.copy(isEnabled = enabled)
+                }
+                save(base)
             }
         }
+
+        item { SectionHeader("Recommended Presets") }
+        items(presets, key = { it.id }) { preset ->
+            FilterPresetCard(
+                preset = preset,
+                isSelected = filterSettings.isEnabled &&
+                    filterSettings.mode == preset.mode &&
+                    filterSettings.allowedPrefixes == preset.allowedPrefixes &&
+                    filterSettings.blockedPrefixes == preset.blockedPrefixes,
+                onApply = {
+                    save(
+                        filterSettings.copy(
+                            isEnabled = true,
+                            mode = preset.mode,
+                            allowedPrefixes = preset.allowedPrefixes,
+                            blockedPrefixes = preset.blockedPrefixes,
+                            showUntagged = preset.showUntagged
+                        )
+                    )
+                }
+            )
+        }
+
+        item { SectionHeader("Mode") }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                FilterModePill(
+                    title = "Whitelist",
+                    subtitle = "Only show selected regions",
+                    selected = filterSettings.mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    save(filterSettings.copy(mode = com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST))
+                }
+                FilterModePill(
+                    title = "Blacklist",
+                    subtitle = "Hide selected clutter",
+                    selected = filterSettings.mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.BLACKLIST,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    save(filterSettings.copy(mode = com.dylandos.iptv.ultimate.data.filter.FilterMode.BLACKLIST))
+                }
+            }
+        }
+
+        item { SectionHeader("Advanced Tokens") }
         item {
             Text(
-                "Filters channels, movies, and series by country prefix (e.g. \"US|\", \"UK:\", \"[CA]\"). " +
-                "Enable filtering then choose WHITELIST to show only allowed regions, or BLACKLIST to hide them.",
+                "Omega IPTV, Trex IPTV and Strong IPTV commonly tag categories with EN, NA, US, USA, English, Canada and similar labels. Use whitelist for a clean home-area list; use blacklist when you only want to hide clutter.",
                 color = TextTertiary,
                 style = MaterialTheme.typography.bodySmall
             )
         }
-
-        if (!filterSettings.isEnabled) return@LazyColumn
-
-        // ── Filter mode ───────────────────────────────────────────────────────
-        item { SectionHeader("Filter Mode") }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                com.dylandos.iptv.ultimate.data.filter.FilterMode.values().forEach { mode ->
-                    val selected = filterSettings.mode == mode
-                    Box(
-                        modifier = Modifier
-                            .dylandosFocusable(onClick = {
-                                save(filterSettings.copy(mode = mode))
-                            })
-                            .background(
-                                if (selected) AccentSurface else BgSurface2,
-                                RoundedCornerShape(8.dp)
-                            )
-                            .border(
-                                width = if (selected) 1.dp else 0.dp,
-                                color = if (selected) Accent else Color.Transparent,
-                                shape = RoundedCornerShape(8.dp)
-                            )
-                            .padding(horizontal = 20.dp, vertical = 10.dp)
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                mode.name,
-                                color = if (selected) Accent else TextSecondary,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            Text(
-                                when (mode) {
-                                    com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST -> "Show only allowed"
-                                    com.dylandos.iptv.ultimate.data.filter.FilterMode.BLACKLIST -> "Hide blocked"
-                                },
-                                color = TextTertiary,
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        }
+            val editingWhitelist = filterSettings.mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST
+            PrefixChipGrid(
+                selectedPrefixes = if (editingWhitelist) filterSettings.allowedPrefixes else filterSettings.blockedPrefixes,
+                editingWhitelist = editingWhitelist,
+                onToggle = { prefix, nowSelected ->
+                    if (editingWhitelist) {
+                        val updated = if (nowSelected) filterSettings.allowedPrefixes + prefix else filterSettings.allowedPrefixes - prefix
+                        save(filterSettings.copy(allowedPrefixes = updated))
+                    } else {
+                        val updated = if (nowSelected) filterSettings.blockedPrefixes + prefix else filterSettings.blockedPrefixes - prefix
+                        save(filterSettings.copy(blockedPrefixes = updated))
                     }
                 }
-            }
-        }
-
-        // ── Quick presets ─────────────────────────────────────────────────────
-        item { SectionHeader("Quick Presets") }
-        item {
-            val presets = listOf(
-                "USA Only" to setOf("US"),
-                "UK + USA" to setOf("UK", "US"),
-                "North America" to setOf("US", "CA", "MX", "NA"),
-                "English Only" to setOf("US", "UK", "CA", "AU", "EN")
             )
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                presets.forEach { (label, prefixes) ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .dylandosFocusable(onClick = {
-                                save(filterSettings.copy(
-                                    isEnabled = true,
-                                    mode = com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST,
-                                    allowedPrefixes = prefixes
-                                ))
-                            })
-                            .background(BgElevated, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 16.dp, vertical = 10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(label, color = TextPrimary, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                prefixes.joinToString(", "),
-                                color = TextTertiary,
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        }
-                    }
-                }
-            }
         }
-
-        // ── Show untagged toggle ──────────────────────────────────────────────
-        item { SectionHeader("Additional Options") }
         item {
             SwitchRow(
-                label   = "Show untagged channels (no prefix)",
+                label = "Show untagged categories",
                 checked = filterSettings.showUntagged
             ) { value ->
                 save(filterSettings.copy(showUntagged = value))
             }
         }
-
-        // ── Allowed prefixes list (whitelist mode) ────────────────────────────
-        if (filterSettings.mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST) {
-            item { SectionHeader("Allowed Prefixes") }
-            item {
-                Text(
-                    "Channels matching these prefixes will be SHOWN. Others are hidden.",
-                    color = TextTertiary, style = MaterialTheme.typography.bodySmall
-                )
-            }
-            item {
-                PrefixChipGrid(
-                    selectedPrefixes = filterSettings.allowedPrefixes,
-                    onToggle = { prefix, nowSelected ->
-                        val updated = if (nowSelected)
-                            filterSettings.allowedPrefixes + prefix
-                        else
-                            filterSettings.allowedPrefixes - prefix
-                        save(filterSettings.copy(allowedPrefixes = updated))
-                    }
-                )
-            }
-        }
-
-        // ── Blocked prefixes list (blacklist mode) ────────────────────────────
-        if (filterSettings.mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.BLACKLIST) {
-            item { SectionHeader("Blocked Prefixes") }
-            item {
-                Text(
-                    "Channels matching these prefixes will be HIDDEN.",
-                    color = TextTertiary, style = MaterialTheme.typography.bodySmall
-                )
-            }
-            item {
-                PrefixChipGrid(
-                    selectedPrefixes = filterSettings.blockedPrefixes,
-                    onToggle = { prefix, nowSelected ->
-                        val updated = if (nowSelected)
-                            filterSettings.blockedPrefixes + prefix
-                        else
-                            filterSettings.blockedPrefixes - prefix
-                        save(filterSettings.copy(blockedPrefixes = updated))
-                    }
-                )
-            }
+        item {
+            Text(
+                if (filterSettings.showUntagged) {
+                    "Untagged provider groups stay visible. Turn this off for the strictest English / North America view."
+                } else {
+                    "Strict mode is active: categories without a recognized region/language tag are hidden in whitelist mode."
+                },
+                color = TextTertiary,
+                style = MaterialTheme.typography.labelSmall
+            )
         }
     }
 }
@@ -3028,12 +3327,14 @@ private fun ContentFilterTab(
 @Composable
 private fun PrefixChipGrid(
     selectedPrefixes: Set<String>,
+    editingWhitelist: Boolean,
     onToggle: (String, Boolean) -> Unit
 ) {
     val allPrefixes = listOf(
-        "US", "UK", "CA", "AU", "EN", "NA", "IN", "FR", "DE", "ES",
-        "IT", "PT", "NL", "PL", "TR", "AR", "MX", "BR", "RU", "SE",
-        "NO", "DK", "FI", "GR", "CZ", "HU", "RO", "BG", "HR", "RS"
+        "EN", "ENG", "ENGLISH", "NA", "NORTHAMERICA", "US", "USA", "UNITEDSTATES",
+        "CA", "CANADA", "UK", "GB", "AU", "NZ", "ES", "SPANISH", "LATINO", "MX",
+        "PT", "BR", "FR", "DE", "IT", "NL", "AR", "MENA", "IN", "HINDI",
+        "XXX", "ADULT", "TEST", "BACKUP", "VOD", "MOVIES", "SERIES", "RADIO", "MUSIC"
     )
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
@@ -3058,12 +3359,124 @@ private fun PrefixChipGrid(
             ) {
                 Text(
                     prefix,
-                    color = if (selected) Accent else TextSecondary,
+                    color = if (selected) {
+                        if (editingWhitelist) Accent else Color(0xFFFFB74D)
+                    } else TextSecondary,
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun FilterStatusCard(
+    enabled: Boolean,
+    mode: com.dylandos.iptv.ultimate.data.filter.FilterMode,
+    allowCount: Int,
+    blockCount: Int
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgElevated, RoundedCornerShape(8.dp))
+            .border(1.dp, BorderDefault, RoundedCornerShape(8.dp))
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = if (enabled) Icons.Default.FilterAlt else Icons.Default.FilterList,
+            contentDescription = null,
+            tint = if (enabled) Accent else TextTertiary,
+            modifier = Modifier.size(24.dp)
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = if (enabled) "Filtering active" else "Filtering off",
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Text(
+                text = if (mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST) {
+                    "Whitelist: $allowCount show tokens, $blockCount cleanup tokens saved"
+                } else {
+                    "Blacklist: $blockCount hidden tokens, $allowCount whitelist tokens saved"
+                },
+                color = TextTertiary,
+                style = MaterialTheme.typography.labelSmall
+            )
+        }
+    }
+}
+
+@Composable
+private fun FilterPresetCard(
+    preset: com.dylandos.iptv.ultimate.data.filter.FilterPreset,
+    isSelected: Boolean,
+    onApply: () -> Unit
+) {
+    val borderColor = if (isSelected) Accent else BorderDefault
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .dylandosFocusable(onClick = onApply)
+            .background(if (isSelected) AccentSurface else BgSurface2, RoundedCornerShape(8.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(
+                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.Public,
+                contentDescription = null,
+                tint = if (isSelected) Accent else TextSecondary,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(preset.title, color = TextPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.weight(1f))
+            Text(
+                if (preset.mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST) "SHOW" else "HIDE",
+                color = if (preset.mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST) Accent else Color(0xFFFFB74D),
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.labelSmall
+            )
+        }
+        Text(preset.description, color = TextTertiary, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(
+            text = if (preset.mode == com.dylandos.iptv.ultimate.data.filter.FilterMode.WHITELIST) {
+                "Shows: ${preset.allowedPrefixes.take(9).joinToString(", ")}"
+            } else {
+                "Hides: ${preset.blockedPrefixes.take(9).joinToString(", ")}"
+            },
+            color = TextSecondary,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun FilterModePill(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .dylandosFocusable(onClick = onClick)
+            .background(if (selected) AccentSurface else BgSurface2, RoundedCornerShape(8.dp))
+            .border(1.dp, if (selected) Accent else BorderDefault, RoundedCornerShape(8.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(title, color = if (selected) Accent else TextPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+        Text(subtitle, color = TextTertiary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -3273,14 +3686,12 @@ private fun SegmentedPick(options: List<String>, selected: String, labels: List<
                         if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
                         when (event.key) {
                             Key.DirectionLeft -> {
-                                // Consume if NOT at first option — prevents tab switching
-                                if (i > 0) { runCatching { focusRequesters[i - 1].requestFocus() }; true }
-                                else false
+                                if (i > 0) runCatching { focusRequesters[i - 1].requestFocus() }
+                                true
                             }
                             Key.DirectionRight -> {
-                                // Consume if NOT at last option — prevents tab switching
-                                if (i < options.size - 1) { runCatching { focusRequesters[i + 1].requestFocus() }; true }
-                                else false
+                                if (i < options.size - 1) runCatching { focusRequesters[i + 1].requestFocus() }
+                                true
                             }
                             Key.DirectionCenter, Key.Enter -> { onSelect(opt); true }
                             else -> false
@@ -3377,15 +3788,30 @@ private fun AboutRow(key: String, value: String) {
     }
 }
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun SettingsIconBtn(onClick: () -> Unit, label: String, content: @Composable () -> Unit) {
+private fun SettingsIconBtn(
+    onClick: () -> Unit,
+    label: String,
+    focusable: Boolean = true,
+    content: @Composable () -> Unit
+) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     IconButton(
         onClick = onClick,
         modifier = Modifier
-            .focusable(interactionSource = interactionSource)
-            .then(if (isFocused) Modifier.border(2.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
+            .then(
+                if (focusable) {
+                    Modifier
+                        .focusable(interactionSource = interactionSource)
+                        .then(if (isFocused) Modifier.border(2.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
+                } else {
+                    // IconButton is focusable by default — must disable or D-pad Right/Up
+                    // from the last Settings tab lands on Back and pops (looks like app close).
+                    Modifier.focusProperties { canFocus = false }
+                }
+            )
     ) { content() }
 }
 
@@ -3400,6 +3826,9 @@ private fun SettingsTextField(
     imeAction: ImeAction = ImeAction.Next,
     keyboardType: KeyboardType = KeyboardType.Text,
     isPassword: Boolean = false,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = 1,
     onDone: (() -> Unit)? = null
 ) {
     var isFocused by remember { mutableStateOf(false) }
@@ -3410,7 +3839,9 @@ private fun SettingsTextField(
         onValueChange = onValueChange,
         label = { Text(label) },
         placeholder = { if (placeholder.isNotEmpty()) Text(placeholder, color = TextSecondary.copy(alpha = 0.4f)) },
-        singleLine = true,
+        singleLine = singleLine,
+        minLines = minLines,
+        maxLines = maxLines,
         visualTransformation = if (isPassword && !showPassword) PasswordVisualTransformation() else VisualTransformation.None,
         trailingIcon = if (isPassword) ({
             IconButton(onClick = { showPassword = !showPassword }) {

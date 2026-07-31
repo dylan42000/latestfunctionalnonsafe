@@ -1,785 +1,649 @@
-# DYLANDOS IPTV ULTIMATE — Android Deep Dive Architecture
+# TECHNICAL MANIFEST — DYLANDOS IPTV ULTIMATE (ANDROID FIRESTICK EDITION)
 
-> **Version:** 3.5.0 (versionCode 42) · **Date:** May 2, 2026  
-> **Package:** `com.dylandos.iptv.ultimate`  
-> **Min SDK:** 21 (Android 5.0) · **Target SDK:** 34 · **Compile SDK:** 35
-
----
-
-## Table of Contents
-
-1. [App Identity & Build Configuration](#1-app-identity--build-configuration)
-2. [Architecture Pattern](#2-architecture-pattern)
-3. [Module & Package Structure](#3-module--package-structure)
-4. [Dependency Injection (Hilt)](#4-dependency-injection-hilt)
-5. [Data Layer](#5-data-layer)
-6. [Network Layer — Xtream Codes API](#6-network-layer--xtream-codes-api)
-7. [Media Playback Layer](#7-media-playback-layer)
-8. [DVR / Recording System](#8-dvr--recording-system)
-9. [UI Layer — Jetpack Compose Screens](#9-ui-layer--jetpack-compose-screens)
-10. [Navigation Graph](#10-navigation-graph)
-11. [TV Focus System](#11-tv-focus-system)
-12. [OTA Update System](#12-ota-update-system)
-13. [Background Workers](#13-background-workers)
-14. [Permissions & Manifest](#14-permissions--manifest)
-15. [Build Variants & Flavors](#15-build-variants--flavors)
-16. [Dependency Catalog](#16-dependency-catalog)
-17. [Key Design Decisions & Notes](#17-key-design-decisions--notes)
+> **Document Class:** Comprehensive Deep-Dive Architecture & Integration Guide  
+> **Target Version:** 4.9.0 (versionCode 79) · **Release Date:** July 16, 2026  
+> **Namespace:** `com.dylandos.iptv.ultimate`  
+> **Min SDK:** 21 (Android 5.0 Lollipop) · **Target SDK:** 35 (Android 15) · **Compile SDK:** 36 (Android 16)  
+> **JVM Target:** Java 17 · **Kotlin Version:** 2.2.10  
+> **Annotation Processing:** Google DevTools KSP (Kotlin Symbol Processing)
+> **Playback:** LibVLC 3.6.0 (live / DVR / timeshift) + AndroidX Media3 / ExoPlayer 1.5.0 (VOD host) — **MPV removed**
+> **Room schema:** v13 (`epg_channel_aliases`, `cached_movies`, `cached_series`)
 
 ---
 
-## 1. App Identity & Build Configuration
+## 1. Executive Summary & App Identity
 
-| Field | Value |
-|---|---|
-| Application ID | `com.dylandos.iptv.ultimate` |
-| Version Name | `3.5.0` |
-| Version Code | `42` |
-| Min SDK | 21 (Android 5.0 Lollipop) |
-| Target SDK | 34 (Android 14) |
-| Compile SDK | 35 |
-| JVM Target | Java 17 |
-| Kotlin Version | 2.0.21 |
-| Annotation Processing | KSP (replaces KAPT — ~40% faster) |
-| Signing Keystore | `dylandos-release.jks` |
-| ABI Support | `armeabi-v7a` (Firestick) · `arm64-v8a` (Premium) · `x86/x86_64` (debug only) |
-| OTA URL | GitHub Gist `6056e65b41641393abf585cecbd92d07` via `BuildConfig.GIST_UPDATE_URL` |
+The Android port of **DYLANDOS IPTV ULTIMATE** is a high-performance, landscape-locked IPTV, VOD, and Series streaming application built on modern Android technologies. Initially designed as a companion to the Windows application, this edition contains unique performance, caching, and playback modifications that enable it to run flawlessly on resource-constrained devices, with a specific focus on the **Amazon Fire TV Stick 4K** platform (which features limited 32-bit ARMv7 hardware, a 2.0 GB RAM ceiling, and restrictive file storage access).
 
-### Gradle Plugins
+This document serves as an exhaustive technical guide for developers, AI vibe-coding agents, and deep-dive maintenance utilities to modify, repair, or upgrade the application while maintaining high memory efficiency, robust playback, and flawless TV focus flow.
 
-```
-com.android.application
-org.jetbrains.kotlin.android
-org.jetbrains.kotlin.plugin.compose  (2.0.21)
-org.jetbrains.kotlin.plugin.serialization  (2.0.21)
-com.google.dagger.hilt.android
-com.google.devtools.ksp
-```
+### Core Key Metrics
+
+| Build Metric | Description | Value |
+|---|---|---|
+| **Package Name** | Main Application ID | `com.dylandos.iptv.ultimate` |
+| **Firestick Variant Suffix** | Application ID Suffix | `com.dylandos.iptv.ultimate.firestick` |
+| **Premium Variant Suffix** | Application ID Suffix | `com.dylandos.iptv.ultimate.premium` |
+| **Debug Suffix** | Debug Application ID Suffix | `.debug` |
+| **Version Name** | Current Release Version | `4.9.0-FIRESTICK` / `4.9.0-PREMIUM` |
+| **Version Code** | Database / Play Store Tracker | `79` |
+| **Signing Profile** | Keystore Alias / Security Certificate | `dylandos` / `dylandos-release.jks` |
+| **Cleartext Support** | Allow cleartext HTTP streams | `true` (Enabled in XML Network Security) |
+| **OTA Gist Endpoint** | Update payload URL | `https://api.github.com/gists/6056e65b41641393abf585cecbd92d07` |
 
 ---
 
-## 2. Architecture Pattern
+## 2. Product Flavor & Build Matrix
 
-The app is a clean **MVVM (Model-View-ViewModel)** architecture layered as follows:
+The Gradle configuration (`android/app/build.gradle.kts`) implements a dual-variant product flavor matrix categorized by the `deviceType` dimension. This optimizes the packaging, binary sizes, and native libraries for low-end and high-end hardware.
 
 ```
-┌──────────────────────────────────────────────────┐
-│  UI Layer  (Jetpack Compose Screens + ViewModels) │
-│  — Unidirectional data flow: State → UI → Events  │
-├──────────────────────────────────────────────────┤
-│  Domain/Repository Layer                          │
-│  — XtreamRepository, DvrRecordingRepository,      │
-│    ContentFilterRepository, SafeRepositoryCall    │
-├──────────────────────────────────────────────────┤
-│  Data Sources                                     │
-│  — Room (SQLite)       Retrofit (Xtream API)      │
-│  — DataStore (prefs)   XMLTV Parser               │
-│  — LibVLC / Media3     OkHttp                     │
-└──────────────────────────────────────────────────┘
+                  ┌──────────────────────┐
+                  │   deviceType Flavor  │
+                  └──────────┬───────────┘
+                             │
+              ┌──────────────┴──────────────┐
+              ▼                             ▼
+      ┌───────────────┐             ┌───────────────┐
+      │  firestick    │             │   premium     │
+      │ (armeabi-v7a) │             │  (arm64-v8a)  │
+      └───────────────┘             └───────────────┘
 ```
 
-- **ViewModels** hold `StateFlow`/`MutableStateFlow` UI state and expose it as immutable `StateFlow<UiState>`.
-- **Repositories** are the single source of truth — they decide whether to serve data from Room cache or fetch fresh from the network.
-- **Screens** are pure Composables that observe state and forward user events back to the ViewModel.
-- Hilt injects all dependencies top-to-bottom.
+### The Variants
+
+#### `firestick` Variant
+* **Application ID Suffix:** `.firestick`
+* **Version Name Suffix:** `-FIRESTICK`
+* **Target Hardware:** Amazon Fire TV Stick 4K, Fire TV Stick Lite, low-cost Android TV boxes.
+* **ABI Optimization:** Stripped to `armeabi-v7a` (32-bit ARM). All 64-bit `.so` files are excluded.
+* **Resource Configuration:** Stripped to English language (`en`) and `xxhdpi` pixel densities to minimize APK footprints (aims for ~25-30 MB).
+* **RAM Allocation:** Programmed to operate under strict low-memory budgets (optimized for 1.5 GB - 2 GB devices).
+
+#### `premium` Variant
+* **Application ID Suffix:** `.premium`
+* **Version Name Suffix:** `-PREMIUM`
+* **Target Hardware:** Nvidia Shield TV, Chromecast with Google TV, high-end tablets, and mobile devices.
+* **ABI Optimization:** Compiled for `arm64-v8a` (64-bit ARM) only.
+* **Resource Configuration:** Includes all supported international languages and asset densities.
+* **RAM Allocation:** Tailored for 3 GB - 8 GB RAM capacities.
+
+#### `debug` Variant (Build Type Override)
+* **Application ID Suffix:** `.debug`
+* **Version Name Suffix:** `-DEBUG`
+* **Emulator/Simulator Support:** Automatically overrides ABI filters to package `armeabi-v7a`, `arm64-v8a`, `x86`, and `x86_64` files. This ensures full runtime compatibility with Android emulators such as LDPlayer 9, BlueStacks, or official Android Studio AVDs on x86_64 CPU architectures, preventing JNI load crashes (`UnsatisfiedLinkError`).
 
 ---
 
-## 3. Module & Package Structure
+## 3. High-Level System Architecture
+
+The application is structured around a strict **MVVM (Model-View-ViewModel)** clean architectural pattern utilizing **Dagger Hilt** for dependency injection, **Retrofit** for network communications, **Room** for local cache storage, and **Jetpack Compose** for building the entire TV-centric UI.
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                              PRESENTATION                              │
+│  [Jetpack Compose UI Screens] ◄──(Observe State)── [ViewModels]        │
+│                                                       │                │
+│                                                 (Trigger Actions)      │
+│                                                       ▼                │
+└───────────────────────────────────────────────────────┬────────────────┘
+                                                        │
+┌───────────────────────────────────────────────────────▼────────────────┐
+│                              DOMAIN LAYER                              │
+│  [Repositories]                                                        │
+│  - XtreamRepository            - DvrRecordingRepository                │
+│  - ContentFilterRepository     - SafeRepositoryCall                    │
+└───────────────────────────────────────────────────────┬────────────────┘
+                                                        │
+┌───────────────────────────────────────────────────────▼────────────────┐
+│                               DATA LAYER                               │
+│  ┌──────────────────────┐  ┌──────────────────┐  ┌──────────────────┐  │
+│  │   Room DB (v13)      │  │  Retrofit API    │  │  DataStore       │  │
+│  │  (SQLite Cache)      │  │  (Xtream / TMDB) │  │  (User Prefs)    │  │
+│  └──────────────────────┘  └──────────────────┘  └──────────────────┘  │
+│  ┌──────────────────────────────────────────────────────────────────┐  │
+│  │                     Playback / Service Engines                   │  │
+│  │   - LibVlcFactory (libvlc.so)       - LazyExoPlayerHost (Media3) │  │
+│  │   - RecordingService / USB timeshift - FieldTelemetry (anon)     │  │
+│  └──────────────────────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+### Unidirectional Data Flow (UDF)
+1. The **UI Screens** observe immutable state objects emitted via `StateFlow` structures from their respective **ViewModels**.
+2. User D-pad events (Clicks, long-presses, text entries) are dispatched directly as events back to the **ViewModels**.
+3. **ViewModels** coordinate business logic asynchronously within a `viewModelScope` by calling the thread-safe APIs exposed by the **Repositories**.
+4. **Repositories** act as the single source of truth, balancing network queries (using **Retrofit**) and locally cached tables (using the **Room Database**).
+
+---
+
+## 4. Package and File Structure Manifest
+
+Below is the directory roadmap mapping the functional subsystems in `android/app/src/main/java/com/dylandos/iptv/ultimate/`:
 
 ```
 com.dylandos.iptv.ultimate
-├── DylandosApp.kt                  # @HiltAndroidApp Application class
-├── data/
+│
+├── DylandosApp.kt                      # Main Application bootstrapping class
+│
+├── data/                               # Data Subsystem
 │   ├── db/
-│   │   ├── AppDatabase.kt          # Room v8 database
+│   │   ├── AppDatabase.kt              # Room Database configuration (Schema v13)
 │   │   ├── dao/
-│   │   │   └── Daos.kt             # ChannelDao, FavoriteDao, WatchHistoryDao,
-│   │   │                           #   DvrRecordingDao, EpgProgramDao, VodResumeDao
+│   │   │   └── Daos.kt                 # Channel, Favorite, WatchHistory, DVR, EPG, VodResume DAOs
 │   │   └── entity/
-│   │       └── Entities.kt         # ChannelEntity, FavoriteEntity, WatchHistoryEntity,
-│   │                               #   DvrRecordingEntity, EpgProgramEntity, VodResumeEntity
+│   │       └── Entities.kt             # Room mapping schemas (ChannelEntity, EpgProgramEntity, etc.)
 │   ├── filter/
-│   │   └── ContentFilterRepository.kt
+│   │   └── ContentFilterRepository.kt  # Content filters (e.g. Parental Lock, hidden categories)
 │   ├── model/
-│   │   ├── XtreamModels.kt         # XtreamAuth, XtreamCategory, XtreamChannel,
-│   │   │                           #   XtreamMovie, XtreamSeries, XtreamMovieInfo, …
-│   │   ├── UpdateInfo.kt           # OTA update payload model
-│   │   └── SavedAccount.kt         # Xtream account credentials model
+│   │   ├── XtreamModels.kt             # Serialized mappings for Xtream Codes queries
+│   │   ├── UpdateInfo.kt               # OTA Update schemas
+│   │   └── SavedAccount.kt             # DataStore credentials mappings
 │   ├── network/
-│   │   ├── XtreamApiService.kt     # Retrofit interface — all Xtream API endpoints
-│   │   ├── XtreamRepository.kt     # Caching gateway for all Xtream calls
-│   │   ├── XmltvParser.kt          # SAX parser for XMLTV EPG feeds
-│   │   ├── UpdateChecker.kt        # GitHub Gist OTA checker + DownloadManager
-│   │   └── TmdbApiService.kt       # TMDB metadata enrichment
-│   ├── repository/
-│   │   ├── DvrRecordingRepository.kt  # DVR recording CRUD + active-slot tracking
-│   │   └── SafeRepositoryCall.kt      # Extension: wraps network calls in try/catch Result<T>
+│   │   ├── XtreamApiService.kt         # Retrofit endpoints for Xtream API
+│   │   ├── XtreamRepository.kt         # Data caching coordinator
+│   │   ├── XmltvParser.kt              # SAX XMLTV EPG data feed parser
+│   │   ├── UpdateChecker.kt            # OTA manager utilizing Android DownloadManager
+│   │   └── TmdbApiService.kt           # TMDB media metadata lookup API
 │   └── util/
-│       ├── StorageDetector.kt      # OTG/USB path resolution for DVR
-│       ├── SeriesInfoHelpers.kt    # Season/episode parsing helpers
-│       └── CategorySort.kt         # Custom category ordering logic
-├── di/
-│   ├── NetworkModule.kt            # OkHttp, Retrofit, Gson — @SingletonComponent
-│   └── DatabaseModule.kt           # Room database + all DAOs — @SingletonComponent
-├── player/
-│   ├── LibVlcFactory.kt            # LibVLC instance builder (Live/VOD/Recording profiles)
+│       ├── AppStartupProfiler.kt       # Logs milliseconds taken during launch phases
+│       ├── MemoryBudgetManager.kt      # Dynamic RAM allocation analyzer
+│       ├── StorageDetector.kt          # Maps physical paths for OTG/USB DVR storage
+│       ├── SeriesInfoHelpers.kt        # Regex tools for Season/Episode parsing
+│       └── CategorySort.kt             # Custom list sort rules
+│
+├── di/                                 # Dependency Injection Modules
+│   ├── NetworkModule.kt                # okhttp3, retrofit2, and API builders
+│   └── DatabaseModule.kt               # Room instances, DAO injections, DataStore
+│
+├── player/                             # Playback Engine Subsystem (LibVLC + Media3 only)
+│   ├── LibVlcFactory.kt                # Builds custom LibVLC instance option strings
 │   └── subtitle/
-│       ├── LibVlcSubtitleManager.kt # Subtitle track enumeration + selection
-│       └── SubtitlePickerSheet.kt   # Bottom-sheet Composable for subtitle selection
+│       ├── LibVlcSubtitleManager.kt    # Tracks and sets internal subtitles
+│       └── SubtitlePickerSheet.kt      # Compose bottom sheet for subtitles selection
+│
+├── receivers/
+│   └── BootReceiver.kt                 # Reschedules DVR recording actions post reboot
+│
 ├── service/
-│   ├── RecordingService.kt         # Foreground service — DVR recording engine
-│   └── PlayerRecordingBridge.kt    # TEE mode: shares live VLC stream with DVR
-├── ui/
-│   ├── MainActivity.kt             # Single-activity host
+│   ├── RecordingService.kt             # Foreground DVR processor (dataSync/mediaPlayback types)
+│   └── PlayerRecordingBridge.kt        # TEE recorder (shares live player stream)
+│
+├── ui/                                 # Presentation / Compose Interface Subsystem
+│   ├── MainActivity.kt                 # Single Activity entry point
+│   ├── common/
+│   │   └── ComposableUtils.kt          # Reusable UI component extensions
 │   ├── components/
-│   │   └── TvFocusable.kt          # Generic TV-focusable wrapper component
+│   │   └── TvFocusable.kt              # Generic TV focus container
 │   ├── focus/
-│   │   ├── DylandosFocusSystem.kt  # `dylandosFocusable` Modifier — animated border + scale
-│   │   ├── FocusStateRepository.kt # Global focus state tracking
-│   │   └── KeyEventRouter.kt       # D-pad key event routing
+│   │   ├── DylandosFocusSystem.kt      # Scale scaling, color borders, spring-damped mod
+│   │   ├── FocusStateRepository.kt     # Focus location tracking
+│   │   └── KeyEventRouter.kt           # Custom key router for canvas elements
 │   ├── navigation/
-│   │   ├── Navigation.kt           # NavGraph + Screen sealed class
-│   │   ├── NavExtensions.kt        # NavController extension helpers
-│   │   └── SeriesPlayerRoute.kt    # Series episode deep-link route builder
+│   │   └── Navigation.kt               # Routing engine for the screens
 │   ├── player/
-│   │   └── PipController.kt        # Picture-in-Picture enter/exit logic
+│   │   └── PipController.kt            # Enters Android PiP mode on supported APIs
 │   ├── screens/
-│   │   ├── splash/                 # SplashScreen + SplashViewModel
-│   │   ├── login/                  # LoginScreen + LoginViewModel (Xtream auth)
-│   │   ├── home/                   # HomeScreen + HomeViewModel (dashboard)
-│   │   ├── livetv/                 # LiveTvScreen + LiveTvViewModel
-│   │   ├── guide/                  # GuideScreen + GuideViewModel + EpgCanvasGrid
-│   │   ├── movies/                 # MoviesScreen + MoviesViewModel
-│   │   ├── series/                 # SeriesScreen + SeriesViewModel
-│   │   ├── player/                 # PlayerScreen + PlayerViewModel (LibVLC + Media3)
-│   │   ├── dvr/                    # DvrScreen + DvrViewModel + DvrStorageViewModel +
-│   │   │                           #   DvrStoragePickerScreen + DvrStorageOption +
-│   │   │                           #   FireOsUsbSetupDialog
-│   │   ├── favorites/              # FavoritesScreen (no dedicated ViewModel — uses shared)
-│   │   ├── search/                 # SearchScreen + SearchViewModel
-│   │   └── settings/               # SettingsScreen + SettingsViewModel
+│   │   ├── splash/                     # SplashScreen & SplashViewModel
+│   │   ├── login/                      # LoginScreen & LoginViewModel
+│   │   ├── home/                       # HomeScreen & HomeViewModel
+│   │   ├── livetv/                     # LiveTvScreen & LiveTvViewModel
+│   │   ├── guide/                      # GuideScreen, GuideViewModel, & EpgCanvasGrid
+│   │   ├── movies/                     # MoviesScreen & MoviesViewModel
+│   │   ├── series/                     # SeriesScreen & SeriesViewModel
+│   │   ├── player/                     # Fullscreen player UI overlay
+│   │   ├── dvr/                        # DvrScreen, DvrViewModel, Storage selectors
+│   │   ├── search/                     # Real-time search UI
+│   │   └── settings/                   # Custom system settings
 │   ├── theme/
-│   │   ├── AppTheme.kt             # MaterialTheme composition
-│   │   ├── Theme.kt                # Dark/Light theme definitions
-│   │   ├── Color.kt                # Brand colors (DylandosCyan #00D4FF, etc.)
-│   │   └── Type.kt                 # Typography scale
-│   ├── update/
-│   │   ├── UpdateViewModel.kt      # OTA update flow coordinator
-│   │   ├── UpdateDialog.kt         # "New version available" dialog Composable
-│   │   └── WhatsNewDialog.kt       # Changelog / What's New bottom sheet
-│   └── util/
-│       └── DvrStoragePickerIntents.kt  # SAF intent builders for OTG storage
-└── workers/
-    ├── ScheduledRecordingWorker.kt # HiltWorker — fires recording at scheduled time
-    └── WatchHistoryPruneWorker.kt  # HiltWorker — prunes stale watch history rows
+│   │   ├── AppTheme.kt                 # MaterialTheme configurations
+│   │   ├── Color.kt                    # Brand color guidelines
+│   │   ├── Theme.kt                    # Color palette configurations
+│   │   └── Type.kt                     # Font parameters
+│   └── update/
+│       ├── UpdateViewModel.kt          # Manages OTA dialogue transitions
+│       ├── UpdateDialog.kt             # Prompt to apply updates
+│       └── WhatsNewDialog.kt           # Displays recent changelogs
+│
+└── workers/                            # WorkManager Asynchronous Tasks
+    ├── ScheduledRecordingWorker.kt     # Triggers background DVR actions via WorkManager
+    └── WatchHistoryPruneWorker.kt      # Cleans old history logs daily
 ```
 
 ---
 
-## 4. Dependency Injection (Hilt)
+## 5. Bootstrapping, Exception Handling & Memory Budgeting
 
-The app uses **Dagger Hilt 2.51.1** with KSP for annotation processing.
+Due to the limited hardware profiles on Fire TV devices, the initialization process in `DylandosApp.kt` implements precise startup tracking and dynamic resource allocation.
 
-### Application Entry Point
+### MemoryBudgetManager Implementation
+The application contains a `MemoryBudgetManager.kt` class which inspects physical RAM and JVM limits, classifying the host hardware into three execution budgets:
+* **LOW_END:** (RAM < 2.5 GB) Optimized for Firesticks.
+* **MID_RANGE:** (2.5 GB ≤ RAM < 4.5 GB) Mid-tier Android TV boxes.
+* **HIGH_END:** (RAM ≥ 4.5 GB) High-end devices (e.g. Shield TV Pro).
+
+Subsystems subscribe to this manager to customize their caches and video buffers:
 
 ```kotlin
-@HiltAndroidApp
-class DylandosApp : Application(), Configuration.Provider, ImageLoaderFactory
+// MemoryBudgetManager allocation ratios
+LOW_END -> MemoryBudget(
+    totalHeapMb     = maxHeapMb,
+    totalRamMb      = totalRamMb,
+    imageCacheMb    = (maxHeapMb * 0.08).toInt().coerceIn(16, 32), // Coil Memory Cache (16-32 MB)
+    imageDiskCacheMb = 50,                                          // Coil Disk Cache (50 MB)
+    engineBufferMb  = (maxHeapMb * 0.15).toInt().coerceIn(24, 48), // LibVLC / Media3 buffer budget (24-48 MB)
+    roomCacheMb     = 8,                                           // Room Write Cache
+    isLowEndDevice  = true,
+    deviceTier      = DeviceTier.LOW_END
+)
 ```
 
-`DylandosApp` implements:
-- `Configuration.Provider` — manual WorkManager initialization (startup provider removed from manifest to prevent double-init).
-- `ImageLoaderFactory` (Coil 2.x API) — memory cache capped at 8% of RAM to prevent OOM on Firestick 2 GB devices.
-- Global crash handler writing to `crash_log.txt` in `filesDir`.
+By capping Coil's memory cache to **8% of the JVM heap (clamped to 16–32 MB)**, the application prevents Out Of Memory (OOM) situations on Firestick devices when navigating large channel and VOD poster listings.
 
-### Modules
+### Custom Uncaught Exception Handler
+The exception handler writes stack traces to `crash_log.txt` inside the app's `filesDir` directory. To prevent the log from growing indefinitely on flash storage, the logger implements a hard limit of **256 KB**. If the log exceeds this threshold, the first half of the log is discarded:
 
-| Module | Scope | Provides |
-|---|---|---|
-| `NetworkModule` | `@Singleton` | `OkHttpClient` (HTTP/2, disk cache, logging), `Gson` (lenient), `Retrofit` + `XtreamApiService`, `TmdbApiService` |
-| `DatabaseModule` | `@Singleton` | `AppDatabase` (Room v8), all 6 DAOs, `DataStore<Preferences>` |
-
----
-
-## 5. Data Layer
-
-### Room Database — `AppDatabase` (v8)
-
-The database has evolved through 8 schema versions with explicit migrations to preserve DVR recording history across app updates.
-
-| Table | Entity | Purpose |
-|---|---|---|
-| `channels` | `ChannelEntity` | Live TV channel cache; indexed on `categoryId`; tracks `lastFetchedAt` for TTL |
-| `favorites` | `FavoriteEntity` | Cross-type favorites (live/vod/series); sorted by `addedAt` |
-| `watch_history` | `WatchHistoryEntity` | Per-episode resume position; indexed on `seriesId`; `isWatched` at ≥85% |
-| `dvr_recordings` | `DvrRecordingEntity` | Persists all DVR records (RECORDING / COMPLETED / FAILED); composite index on `(status, startTimeMs)` for fast Active/Completed queries |
-| `epg_programs` | `EpgProgramEntity` | 7-day XMLTV EPG storage; Room-indexed for fast guide queries |
-| `vod_resume` | `VodResumeEntity` | Per-movie resume position written every 30 s + on stop; `isWatched` at ≥90% |
-
-**Migration history:**
-- v1→v2: added `WatchHistoryEntity` + `lastFetchedAt` on channels
-- v2→v3: added `categoryId` index on channels
-- v3→v4: added `DvrRecordingEntity`
-- v4→v5: added `EpgProgramEntity` for 7-day EPG
-- v5→v6: no-op migration — protects `dvr_recordings` from destructive wipe
-- v6→v7: added DVR composite indexes `(status,startTimeMs)`
-- v7→v8: added `vod_resume` table
-
-### DataStore
-
-`DataStore<Preferences>` stores:
-- Xtream server URL, username, password
-- DVR storage URI (SAF-persisted tree URI for OTG)
-- User preferences (player selection, theme, etc.)
-
-### Repositories
-
-| Repository | Responsibilities |
-|---|---|
-| `XtreamRepository` | Caches categories + streams from Xtream API into Room; serves from cache with configurable TTL |
-| `DvrRecordingRepository` | In-memory active slot tracking + Room persistence for completed/failed records; exposes `activeCount()` |
-| `ContentFilterRepository` | Per-user content filters (category hide, adult lock) |
-
-`SafeRepositoryCall` — a Kotlin extension function that wraps any suspend call in `try/catch`, returning `Result<T>`, with Timber logging on failure.
-
----
-
-## 6. Network Layer — Xtream Codes API
-
-### `XtreamApiService` (Retrofit)
-
-All requests go to `player_api.php` with `username`/`password` query parameters.
-
-| Endpoint Action | Method | Returns |
-|---|---|---|
-| *(none)* — authenticate | `GET` | `XtreamAuth` (account info + server info) |
-| `get_live_categories` | `GET` | `List<XtreamCategory>` |
-| `get_live_streams` | `GET` | `List<XtreamChannel>` (optional `category_id` filter) |
-| `get_vod_categories` | `GET` | `List<XtreamCategory>` |
-| `get_vod_streams` | `GET` | `List<XtreamMovie>` |
-| `get_vod_info` | `GET` | `XtreamMovieInfo` (cast, plot, TMDB ID) |
-| `get_series_categories` | `GET` | `List<XtreamCategory>` |
-| `get_series` | `GET` | `List<XtreamSeries>` |
-| `get_series_info` | `GET` | Series + all seasons/episodes |
-
-### Stream URL Construction
-
-```
-Live:    {server}/live/{username}/{password}/{streamId}.ts
-VOD:     {server}/movie/{username}/{password}/{streamId}.{ext}
-Series:  {server}/series/{username}/{password}/{episodeId}.{ext}
+```kotlin
+val crashLog = java.io.File(filesDir, "crash_log.txt")
+if (crashLog.exists() && crashLog.length() > 256 * 1024) {
+    val lines = crashLog.readLines()
+    crashLog.writeText(lines.drop(lines.size / 2).joinToString("\n") + "\n")
+}
+crashLog.appendText("${System.currentTimeMillis()}: ${throwable.javaClass.simpleName}: ${throwable.message}\n")
 ```
 
-The `extension` field is passed through the navigation route so the correct container format is always used (`.ts` for live, `.mp4`/`.mkv`/etc for VOD/series).
-
-### OkHttp Configuration
-
-- HTTP/2 + HTTP/1.1 protocol list
-- 4 MB disk cache
-- Connection pool: 10 connections / 5-min keep-alive
-- Max concurrent requests: 20 (`Dispatcher`)
-- Logging interceptor: `BODY` in debug, `NONE` in release
-
-### `XmltvParser`
-
-SAX-based XMLTV parser that ingests provider EPG XML (gzipped or plain). Parses `<channel>` and `<programme>` elements into `EpgProgramEntity` rows stored in Room. Supports 7-day programme guide storage.
-
-### `TmdbApiService`
-
-Retrofit service for TMDB metadata enrichment — movie artwork, cast bios, ratings for VOD detail pages.
+To avoid crashes from interrupting background processes, the handler keeps the application alive if a background thread crashes. Only main-thread exceptions are forwarded to the system crash dialog.
 
 ---
 
-## 7. Media Playback Layer
+## 6. Room Database Cache & Migrations (v13)
 
-The app uses **LibVLC 3.6.0** as the primary player engine with **Media3 / ExoPlayer 1.5.0** as fallback/secondary.
+The data layer uses Room (`AppDatabase.kt`) to cache content metadata locally. This keeps the user interface responsive and enables offline features like DVR recording lookups without reloading data from the IPTV server on every boot.
 
-### `LibVlcFactory`
-
-Provides three distinct LibVLC instance profiles:
-
-#### Live TV Profile
-```
---network-caching=1500      (1.5 s — stability vs latency balance)
---live-caching=1500
---clock-jitter=0            (no compensation — keeps latency low)
---no-drop-late-frames
---no-skip-frames
---rtsp-tcp                  (reliable RTSP over TCP on WiFi)
---http-reconnect            (auto-reconnect on stream drop)
---aout=opensles             (best audio on FireOS/Android TV)
---audio-resampler=soxr
---codec=mediacodec_ndk,iomx,all   (hardware H.264/H.265 via MediaCodec NDK)
---mediacodec-dr             (direct rendering — saves RAM)
---no-mediacodec-adaptive-playback (prevents resolution flicker on Firestick)
-```
-
-#### VOD Profile
-Higher buffer values for smooth high-bitrate MKV/MP4 playback.
-
-#### Recording (Headless) Profile
-No audio/video output (`--aout=dummy`, `--vout=dummy`) — stream-copy only via `:sout`.
-
-### `PlayerViewModel`
-
-Central playback coordinator:
-- Initializes the correct `LibVlcFactory` profile based on `streamType` (live/vod/series).
-- Exposes `StateFlow<PlayerUiState>` with position, duration, buffering %, subtitle tracks.
-- Writes `VodResumeEntity` to Room every 30 s + on `onStop` for VOD.
-- Writes `WatchHistoryEntity` for series episodes.
-- Manages `PlayerRecordingBridge` to allow DVR TEE mode on the active stream.
-
-### `LibVlcSubtitleManager`
-
-- Enumerates subtitle tracks from the active `MediaPlayer`.
-- Exposes `List<SubtitleTrack>` for the picker sheet.
-- Sets active track index on `MediaPlayer` synchronously.
-
-### `SubtitlePickerSheet`
-
-Material3 `ModalBottomSheet` Composable listing all subtitle tracks with a selection radio button; driven by `LibVlcSubtitleManager`.
-
-### Picture-in-Picture
-
-`PipController` handles PiP enter/exit:
-- Calls `Activity.enterPictureInPictureMode()` with correct aspect ratio on Android 8+.
-- Provides a back-press handler to exit PiP cleanly.
-
-### Media3 / ExoPlayer (Secondary)
-
-- Used for HLS adaptive streams when LibVLC is not preferred.
-- `media3-exoplayer-hls` + `media3-exoplayer-dash` for adaptive ABR.
-- `media3-session` provides MediaSession integration for lock-screen controls.
-
----
-
-## 8. DVR / Recording System
-
-The DVR system is one of the most complex subsystems in the app.
-
-### `RecordingService` (Foreground Service)
-
-- **Type:** `foregroundServiceType="dataSync|mediaPlayback"`
-- **Max concurrent recordings:** 3 (slots 1–3)
-
-**Two recording backends:**
-
-| Mode | Backend | Description |
-|---|---|---|
-| Direct | LibVLC `:sout` stream-copy | Opens a dedicated LibVLC instance; `:sout=#std{access=file,mux=ts,dst=<path>}` writes MPEG-TS with no re-encoding. Equivalent to `ffmpeg -c copy`. |
-| TEE | `PlayerRecordingBridge` | Piggy-backs on the existing active player connection — avoids a duplicate stream open on single-connection servers. |
-
-**Output path resolution (priority order):**
-1. OTG/USB via `StorageDetector.findOtgPath()` — direct filesystem access, no SAF needed
-2. Primary external `getExternalFilesDir("DVR")`
-3. Internal `filesDir/DVR` (Firestick last resort)
-
-Recordings are stored in per-provider subfolders named after the server hostname. File naming uses date/time stamps with the channel name.
-
-**Actions handled:**
-- `START_RECORDING` — extras: `recording_id`, `stream_url`, `channel_name`, `slot` (1–3), `storage_uri`
-- `STOP_RECORDING` — extras: `recording_id`
-- `STOP_ALL` — stops all slots and the service
-
-### `ScheduledRecordingWorker`
-
-`@HiltWorker` (`CoroutineWorker`) scheduled via WorkManager at the user-configured start time using `setInitialDelay`. On trigger:
-1. Checks `dvrRepository.activeCount() < MAX_CONCURRENT_RECORDINGS`.
-2. Starts `RecordingService` with `START_RECORDING` intent.
-3. Schedules a follow-up worker to fire `STOP_RECORDING` after `durationMs`.
-4. If all slots are occupied, posts a notification to the user.
-
-### `StorageDetector`
-
-Scans for OTG/USB storage paths on FireOS where SAF URIs may not be reliable:
-- Checks `/mnt/media_rw/`, `/storage/`, `/mnt/usb*/` paths.
-- Returns the first writable path found.
-- Falls back to SAF `DocumentFile` resolution when direct path fails.
-
-### `DvrStoragePickerScreen`
-
-Full-screen Compose UI for selecting recording destination:
-- Lists detected storage options (`DvrStorageOption`): Internal, External SD, OTG USB.
-- Uses `DvrStoragePickerIntents.kt` to launch the Android Storage Access Framework folder picker for non-OTG paths.
-- Includes `FireOsUsbSetupDialog` — instructions dialog for FireOS users enabling OTG USB recording.
-
----
-
-## 9. UI Layer — Jetpack Compose Screens
-
-All screens are 100% Jetpack Compose with Material3 components. The app is lock-screened in **landscape orientation**.
-
-### Screen Inventory
-
-| Screen | ViewModel | Key Features |
-|---|---|---|
-| `SplashScreen` | `SplashViewModel` | Intro animation; auto-navigates to Login or Home based on saved credentials |
-| `LoginScreen` | `LoginViewModel` | Xtream Codes server URL + username + password entry; authenticates via `XtreamRepository`; saves to DataStore |
-| `HomeScreen` | `HomeViewModel` | Dashboard with continue-watching, recent favorites, featured content hero banner |
-| `LiveTvScreen` | `LiveTvViewModel` | Category sidebar + channel grid; channel logo loaded via Coil; Palette dynamic theming on logo colors |
-| `GuideScreen` | `GuideViewModel` + `EpgCanvasGrid` | 7-day EPG guide; custom Canvas-drawn grid for performance (avoids LazyColumn re-composition on scroll) |
-| `MoviesScreen` | `MoviesViewModel` | Paginated VOD grid; Coil poster images; resume progress bars from `VodResumeEntity` |
-| `SeriesScreen` | `SeriesViewModel` | Series grid + detail popup with season/episode list; "Resume from Ep X" driven by `WatchHistoryEntity` |
-| `PlayerScreen` | `PlayerViewModel` | Full-screen LibVLC playback; custom player controls overlay; subtitle picker; record button triggers DVR; PiP button |
-| `DvrScreen` | `DvrViewModel` | Active / Scheduled / Completed tabs; recording list with progress and duration |
-| `DvrStoragePickerScreen` | `DvrStorageViewModel` | Storage destination selector (see §8) |
-| `FavoritesScreen` | *(shared)* | Cross-type favorites list (live/vod/series); driven by `FavoriteDao` Flow |
-| `SearchScreen` | `SearchViewModel` | Real-time search across channels + movies + series; debounced query with `300 ms` delay |
-| `SettingsScreen` | `SettingsViewModel` | Player engine selection, DVR settings, account management, OTA check |
-
-### `EpgCanvasGrid`
-
-A purpose-built Compose Canvas component for the EPG Guide screen:
-- Draws the time header, channel rows, and programme blocks directly on `Canvas` to avoid 1000+ LazyColumn items re-composing during horizontal scroll.
-- Supports drag/fling scroll in both axes.
-- Colour-codes programme blocks by category.
-- Focus ring drawn in DylandosCyan (`#00D4FF`) for selected cell.
-
-### Theme
-
-- **Primary brand colour:** DylandosCyan `#00D4FF`
-- Forced dark theme (no light mode) — optimised for OLED/TV screens.
-- `AppTheme` wraps all screens with `MaterialTheme` + custom `Typography` + `Colors`.
-
----
-
-## 10. Navigation Graph
-
-Single `NavHost` in `MainActivity`. Start destination is `splash`.
+**Current schema (v13):**
+- Channels, favorites, watch history, DVR recordings, scheduled recordings
+- `epg_programs` + `epg_channel_aliases` (XMLTV match map)
+- `vod_resume`, custom lists
+- `cached_movies` / `cached_series` — Room-paged VOD catalogs (Phase A OOM fix)
 
 ```
-splash → login ──────────────────────────────────────┐
-                                                       ↓
-         login (auto-skip if saved creds) → home ──────┤
-                                                       │
-home ─┬─ live_tv                                       │
-      ├─ guide                                         │
-      ├─ movies                                        │
-      ├─ series                                        │
-      ├─ dvr                                           │
-      ├─ favorites                                     │
-      ├─ search                                        │
-      └─ settings                                      │
-                                                       │
-Any screen ──→ player/{streamType}/{streamId}/{ext} ───┘
+                   ┌──────────────────────────────────┐
+                   │           AppDatabase            │
+                   └────────────────┬─────────────────┘
+                                    │
+    ┌──────────────┬────────────────┼──────────────┬──────────────┐
+    ▼              ▼                ▼              ▼              ▼
+┌───────┐      ┌───────┐        ┌───────┐      ┌───────┐      ┌───────┐
+│channel│      │favori.│        │watch_h│      │dvr_rec│      │epg_pro│
+└───────┘      └───────┘        └───────┘      └───────┘      └───────┘
 ```
 
-**`Screen` sealed class routes:**
+### Table Definitions
 
-| Screen | Route |
-|---|---|
-| `Splash` | `splash` |
-| `Login` | `login` |
-| `Home` | `home` |
-| `LiveTV` | `live_tv` |
-| `Guide` | `guide` |
-| `Movies` | `movies` |
-| `Series` | `series` |
-| `Dvr` | `dvr` |
-| `Favorites` | `favorites` |
-| `Search` | `search` |
-| `Settings` | `settings` |
-| `Player` | `player/{streamType}/{streamId}/{extension}` |
+1. **`channels` (`ChannelEntity`):** Local cache for IPTV live streams. Index is set on `categoryId` to optimize sidebar navigation.
+2. **`favorites` (`FavoriteEntity`):** Stores user favorites for Live TV, Movies, and Series. Uses a composite key to prevent duplicates.
+3. **`watch_history` (`WatchHistoryEntity`):** Saves progress for Series episodes. If progress exceeds 85%, the episode is marked as completed.
+4. **`dvr_recordings` (`DvrRecordingEntity`):** Stores planned, active, completed, and failed DVR actions. Indexed by `(status, startTimeMs)` to speed up list queries.
+5. **`epg_programs` (`EpgProgramEntity`):** Stores up to 7 days of TV guide entries parsed from XMLTV feeds.
+6. **`vod_resume` (`VodResumeEntity`):** Stores resume points for Movies. Saves progress every 30 seconds and when playback stops. If progress exceeds 90%, the item is marked as watched.
 
-The `Player` route carries three path parameters:
-- `streamType` — `"live"`, `"vod"`, or `"series"`
-- `streamId` — typed as `String` (non-numeric Xtream series IDs are supported)
-- `extension` — container format (`.ts`, `.mp4`, `.mkv`, etc.)
+### Migration Roadmap
+
+* **v1 → v2:** Added `WatchHistoryEntity` and `lastFetchedAt` timestamp column to `channels` cache.
+* **v2 → v3:** Added SQL indices on `categoryId` in the `channels` table to optimize query speeds.
+* **v3 → v4:** Added `dvr_recordings` table to support initial DVR scheduling.
+* **v4 → v5:** Added `epg_programs` table with index patterns to accommodate XMLTV EPG data.
+* **v5 → v6:** No-op migration to protect DVR lists and prevent database wipes during application updates.
+* **v6 → v7:** Added composite index on `(status, startTimeMs)` in `dvr_recordings`.
+* **v7 → v8:** Added `vod_resume` table.
 
 ---
 
-## 11. TV Focus System
+## 7. Network Layer & Protocol Pinning
 
-All interactive Compose elements use the `dylandosFocusable` Modifier from `DylandosFocusSystem.kt`.
+Network requests are managed by Retrofit and a custom OkHttpClient configured in `NetworkModule.kt`. 
 
-### `dylandosFocusable` Modifier
+### OkHttpClient Configuration
+* **Keep-Alive:** Configured for 10 concurrent connections with a 5-minute keep-alive timeout.
+* **Request Dispatcher:** Limit set to 20 concurrent connections.
+* **Disk Cache:** Capped at 4 MB to minimize flash storage usage.
+* **Protocol Selection:** Set to HTTP/2 and HTTP/1.1 fallback support.
 
-Provides:
-- **Animated focus border** — `animateColorAsState` from `Color.Transparent` → `DylandosCyan (#00D4FF)` in 150 ms.
-- **Spring scale** — `animateFloatAsState` to `1.08f` with `DampingRatioMediumBouncy` on focus.
-- **D-pad OK handling** — intercepts `KeyEvent.KEYCODE_DPAD_CENTER` and `KeyEvent.KEYCODE_ENTER` to call `onClick`.
-- **Long-press** support via `combinedClickable`.
-- Optional `FocusRequester` for programmatic focus.
-- `enabled` flag for disabled state.
+> [!IMPORTANT]
+> **OkHttp Version Pinning:** The OkHttp client library is pinned at version `4.12.0`. Upgrading to version 5.x alpha causes Coil `2.7.0` image loaders to fail with `NoSuchMethodError` crashes, which prevents channel logos and poster art from loading.
 
-### `KeyEventRouter`
+### Xtream Codes API Routes
+The `XtreamApiService.kt` interface routes queries to the provider's `player_api.php` file using the following queries:
 
-Routes D-pad directional key events to the correct Composable subtree, especially for the `EpgCanvasGrid` and `PlayerScreen` control overlays where standard Compose focus traversal is insufficient.
+```kotlin
+// Interface signature matching the Xtream Codes protocol structure
+interface XtreamApiService {
+    @GET("player_api.php")
+    suspend fun authenticate(
+        @Query("username") u: String,
+        @Query("password") p: String
+    ): XtreamAuth
 
-### `FocusStateRepository`
+    @GET("player_api.php")
+    suspend fun getLiveCategories(
+        @Query("username") u: String,
+        @Query("password") p: String,
+        @Query("action") a: String = "get_live_categories"
+    ): List<XtreamCategory>
 
-Global singleton (injected by Hilt) that tracks the currently focused screen/section. Used by `PlayerScreen` to suppress D-pad navigation when the control overlay is hidden.
+    @GET("player_api.php")
+    suspend fun getLiveStreams(
+        @Query("username") u: String,
+        @Query("password") p: String,
+        @Query("action") a: String = "get_live_streams"
+    ): List<XtreamChannel>
+
+    @GET("player_api.php")
+    suspend fun getVodStreams(
+        @Query("username") u: String,
+        @Query("password") p: String,
+        @Query("action") a: String = "get_vod_streams"
+    ): List<XtreamMovie>
+
+    @GET("player_api.php")
+    suspend fun getSeries(
+        @Query("username") u: String,
+        @Query("password") p: String,
+        @Query("action") a: String = "get_series"
+    ): List<XtreamSeries>
+
+    @GET("player_api.php")
+    suspend fun getSeriesInfo(
+        @Query("username") u: String,
+        @Query("password") p: String,
+        @Query("action") a: String = "get_series_info",
+        @Query("series_id") id: String
+    ): XtreamSeriesInfoResponse
+}
+```
 
 ---
 
-## 12. OTA Update System
+## 8. Playback Engine Architecture (LibVLC + Media3)
 
-### Flow
+Playback is LibVLC for live/DVR plus Media3 (`LazyExoPlayerHost`) for VOD and USB live timeshift. There is no third native engine layer.
 
 ```
-App launch → UpdateViewModel.checkForUpdate()
-           → UpdateChecker.checkForUpdate()
-           → HTTP GET BuildConfig.GIST_UPDATE_URL
-           → Parse GitHub Gist API JSON → extract first JSON file
-           → Compare remote versionCode > BuildConfig.VERSION_CODE
-           → if newer → emit UpdateInfo → show UpdateDialog
+                    ┌─────────────────────────┐
+                    │      PlayerScreen       │
+                    └───────────┬─────────────┘
+                                │
+          ┌─────────────────────┼─────────────────────┐
+          ▼                     ▼                     ▼
+┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+│     LibVLC       │  │ Media3 ExoPlayer │  │  RecordingService│
+│  Live TS / DVR   │  │ VOD + USB timeshift│ │  foreground DVR │
+└──────────────────┘  └──────────────────┘  └──────────────────┘
 ```
 
-### `UpdateChecker`
+### Engine Selection Rules
 
-- Uses a dedicated `OkHttpClient` with 10 s timeouts (separate from the main networking client).
-- Supports three payload schemas:
-  1. GitHub Gist API (`files` object, any JSON file name)
-  2. Direct raw JSON endpoint
-  3. Legacy schema with `buildVariants` / top-level `apkUrl`
-- Flavor-aware: picks `flavors.firestick.apkUrl` or `flavors.premium.apkUrl` based on current build flavor.
-- Validates SHA-256 of downloaded APK before triggering install.
-- Uses Android `DownloadManager` for the actual APK download (handles WiFi/data conditions, survives process death).
-- `FileProvider` with authority `{applicationId}.fileprovider` shares the downloaded APK file with the system installer.
-
-### `UpdateDialog` & `WhatsNewDialog`
-
-- `UpdateDialog` — Material3 AlertDialog showing version name, size, changelog bullet list, and "Update Now" / "Later" buttons.
-- `WhatsNewDialog` — ModalBottomSheet showing the changelog for the current version on first launch after an update.
-
----
-
-## 13. Background Workers
-
-Both workers are `@HiltWorker` (`CoroutineWorker`) injected with Hilt and managed by WorkManager.
-
-### `ScheduledRecordingWorker`
-
-- **Schedule trigger:** `OneTimeWorkRequest` with `setInitialDelay(startTimeMs - now)`.
-- **Unique work name:** `"scheduled_{recordingId}"` — cancellable by ID.
-- **Logic:**
-  1. Validate required input data (`recording_id`, `stream_url`).
-  2. Check DVR slot availability via `DvrRecordingRepository.activeCount()`.
-  3. Start `RecordingService` with `ACTION_START`.
-  4. Schedule a paired stop worker after `durationMs`.
-  5. Post notification if all slots are occupied.
-
-### `WatchHistoryPruneWorker`
-
-- **Schedule:** Periodic `PeriodicWorkRequest` (daily), scheduled during `DylandosApp.onCreate()` on a background coroutine.
-- **Logic:** Deletes `WatchHistoryEntity` rows older than a configurable retention window (default 90 days) to prevent unbounded Room growth.
-
----
-
-## 14. Permissions & Manifest
-
-### Declared Permissions
-
-| Permission | Purpose |
-|---|---|
-| `INTERNET` | Stream playback + API calls |
-| `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` | Network availability checks |
-| `CHANGE_WIFI_MULTICAST_STATE` | Multicast EPG sources |
-| `WAKE_LOCK` | Keep CPU alive during recording |
-| `FOREGROUND_SERVICE` | DVR RecordingService |
-| `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | Player foreground service type |
-| `FOREGROUND_SERVICE_DATA_SYNC` | Recording foreground service type |
-| `POST_NOTIFICATIONS` | Recording start/stop notifications |
-| `WRITE_EXTERNAL_STORAGE` (maxSdkVersion 28) | Legacy DVR storage on Android ≤9 |
-| `READ_EXTERNAL_STORAGE` (maxSdkVersion 32) | Legacy media access |
-| `READ_MEDIA_VIDEO` / `READ_MEDIA_IMAGES` | Android 13+ granular permissions |
-| `MANAGE_EXTERNAL_STORAGE` | OTG/USB write on Android 11+ (sideload only) |
-| `SCHEDULE_EXACT_ALARM` / `USE_EXACT_ALARM` | Scheduled DVR recordings |
-| `RECEIVE_BOOT_COMPLETED` | Re-schedule DVR alarms after reboot |
-| `REQUEST_INSTALL_PACKAGES` | OTA APK install |
-
-### Hardware Features (all `required="false"`)
-
-- `android.hardware.touchscreen`
-- `android.software.leanback`
-- `android.hardware.type.television`
-- `android.hardware.usb.host` (OTG)
-
-### Application Flags
-
-| Flag | Value | Reason |
-|---|---|---|
-| `hardwareAccelerated` | `true` | Smooth Compose animations on TV |
-| `largeHeap` | `true` | High-res poster images + LibVLC buffers |
-| `usesCleartextTraffic` | `true` | Most IPTV providers use HTTP |
-| `requestLegacyExternalStorage` | `true` | DVR storage on Android 9 |
-
-### Activities & Services
-
-| Component | Notes |
-|---|---|
-| `MainActivity` | `launchMode="singleTask"`, landscape, PiP-enabled, `LEANBACK_LAUNCHER` category |
-| `PlayerActivity` | Separate activity for fullscreen playback (legacy XML View path), PiP-enabled |
-| `RecordingService` | `foregroundServiceType="dataSync\|mediaPlayback"`, not exported |
-| `FileProvider` | Authority `{applicationId}.fileprovider` for OTA APK sharing |
-
----
-
-## 15. Build Variants & Flavors
-
-### Flavor Dimension: `deviceType`
-
-| Flavor | App ID Suffix | ABI | Resource Configs | Target Device |
+| Stream Type | Format | Primary Engine | Fallback Engine | Reason |
 |---|---|---|---|---|
-| `firestick` | `.firestick` | `armeabi-v7a` only | `en`, `xxhdpi` | Fire TV Stick 4K (ARMv7, 2 GB RAM) |
-| `premium` | `.premium` | `arm64-v8a` only | *(all)* | High-end Android/TV devices (ARM64, 4 GB+ RAM) |
+| **Live TV** | `.ts`, MPEG-TS, RTSP, HLS | **LibVLC** | Media3 | LibVLC handles raw TS / network drops and DVR `:sout` copy. |
+| **Live + USB timeshift** | pause-live buffer on USB | **Media3** | — | Single-engine path; LibVLC not mixed while timeshift owns live. |
+| **Movies / VOD** | `.mp4`, `.mkv`, HLS | **Media3 (ExoPlayer)** via `LazyExoPlayerHost` | LibVLC | Media3 for VOD host; LibVLC remains available for problematic streams. |
+| **TV Series** | Episodic VOD | **Media3 (ExoPlayer)** | LibVLC | Matches the VOD playback path. |
+| **DVR / catch-up** | Scheduled + Xtream timeshift URLs | **LibVLC** / Media3 per path | — | Stream-copy recording stays on LibVLC. |
 
-### Build Types
+### LibVLC Engine Config (`LibVlcFactory.kt`)
+For live channels, LibVLC prioritizes low-latency stream startup:
 
-| Type | Minify | Debug | ABI |
-|---|---|---|---|
-| `debug` | ❌ | ✅ | All 4 ABIs (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`) — LDPlayer 9 (x86_64) compatibility |
-| `release` | ✅ R8 + resource shrink | ❌ | Per-flavor (single ABI) |
-
-### Full Variant Matrix
-
+```kotlin
+val liveOptions = listOf(
+    "--network-caching=1500",                  // 1.5 seconds buffer target
+    "--live-caching=1500",
+    "--clock-jitter=0",                        // Disable jitter compensation for lower delay
+    "--no-drop-late-frames",
+    "--no-skip-frames",
+    "--rtsp-tcp",                              // Use TCP for more stable RTSP playback
+    "--http-reconnect",                        // Reconnect automatically if connection drops
+    "--aout=opensles",                         // Best compatibility audio output for FireOS
+    "--audio-resampler=soxr",
+    "--codec=mediacodec_ndk,iomx,all",         // NDK Hardware acceleration fallback sequence
+    "--mediacodec-dr",                         // Direct surface rendering
+    "--no-mediacodec-adaptive-playback"        // Prevents resolution flickering on Firestick
+)
 ```
-firestickDebug    — com.dylandos.iptv.ultimate.firestick.debug
-firestickRelease  — com.dylandos.iptv.ultimate.firestick
-premiumDebug      — com.dylandos.iptv.ultimate.premium.debug
-premiumRelease    — com.dylandos.iptv.ultimate.premium
-```
-
-### Signing
-
-Release builds use `dylandos-release.jks` (keystore embedded in the `android/app/` directory).
 
 ---
 
-## 16. Dependency Catalog
+## 9. DVR Recording and Storage Management
 
-### Core Android
+The DVR system runs as a foreground service (`RecordingService.kt`) with two distinct recording methods:
 
-| Library | Version |
-|---|---|
-| `androidx.core:core-ktx` | 1.15.0 |
-| `androidx.lifecycle:lifecycle-runtime-ktx` | 2.8.7 |
-| `androidx.lifecycle:lifecycle-viewmodel-compose` | 2.8.7 |
-| `androidx.activity:activity-compose` | 1.9.3 |
-| `androidx.appcompat:appcompat` | 1.7.0 |
-| `androidx.leanback:leanback` | 1.0.0 |
-| `androidx.documentfile:documentfile` | 1.0.1 |
-| `androidx.palette:palette-ktx` | 1.0.0 |
+```
+                      ┌──────────────────────┐
+                      │   RecordingService   │
+                      └──────────┬───────────┘
+                                 │
+                 ┌───────────────┴───────────────┐
+                 ▼                               ▼
+      ┌──────────────────────┐        ┌──────────────────────┐
+      │   Direct Mux Mode    │        │       TEE Mode       │
+      │  (Dedicated Stream)  │        │   (Shared Connection)│
+      └──────────────────────┘        └──────────────────────┘
+```
 
-### Jetpack Compose (BOM 2024.12.01)
+1. **Direct Mode (Standard):** Launches an independent, headless LibVLC instance (`--vout=dummy`, `--aout=dummy`) and saves the stream to disk using direct copy:
+   `:sout=#std{access=file,mux=ts,dst=/path/to/file.ts}`
+2. **TEE Mode:** Uses `PlayerRecordingBridge.kt` to share the stream connection of an active live player. This prevents opening a second connection, helping users stay within connection limits set by their IPTV provider.
 
-| Library | Notes |
-|---|---|
-| `compose-bom` | 2024.12.01 |
-| `ui`, `ui-graphics`, `ui-tooling-preview` | — |
-| `material3` | Primary UI components |
-| `material-icons-extended` | Full icon set |
+### OTG USB Storage Integration
+Due to the Storage Access Framework (SAF) limitations on Amazon FireOS (where USB drives can lose their mount paths after a system restart), the app uses `StorageDetector.kt` to find direct mount paths:
 
-### Navigation
+```kotlin
+// Scan paths on FireOS
+val mountPoints = listOf("/mnt/media_rw/", "/storage/", "/mnt/usb/")
+for (point in mountPoints) {
+    val dir = File(point)
+    if (dir.exists() && dir.isDirectory) {
+        val contents = dir.listFiles()
+        // Find writable subdirectories on the drive
+    }
+}
+```
 
-| Library | Version |
-|---|---|
-| `androidx.navigation:navigation-compose` | 2.8.5 |
+If a direct mount path is not found, the app falls back to SAF-registered directory trees (`DocumentFile`).
 
-### Dependency Injection
+### DVR Task Scheduling
+WorkManager manages recording tasks via `ScheduledRecordingWorker.kt` (configured as a `@HiltWorker`). The workflow operates as follows:
 
-| Library | Version |
-|---|---|
-| `com.google.dagger:hilt-android` | 2.51.1 |
-| `androidx.hilt:hilt-navigation-compose` | 1.2.0 |
-| `androidx.hilt:hilt-work` | 1.2.0 |
+```
+  User schedules record via EPG
+             │
+             ▼
+  WorkManager creates OneTimeWorkRequest with delay
+             │
+             ▼
+  [Device Wakes / Alarm Fires]
+             │
+             ▼
+  Check: activeCount < 3?
+        ├── YES ──► Start RecordingService (Foreground Notification)
+        └── NO  ──► Display Error Toast / Notification
+```
 
-### Database & Storage
-
-| Library | Version |
-|---|---|
-| `androidx.room:room-runtime` | 2.6.1 |
-| `androidx.room:room-ktx` | 2.6.1 |
-| `androidx.datastore:datastore-preferences` | 1.1.1 |
-
-### Networking
-
-| Library | Version |
-|---|---|
-| `com.squareup.retrofit2:retrofit` | 2.11.0 |
-| `com.squareup.retrofit2:converter-gson` | 2.11.0 |
-| `com.squareup.okhttp3:okhttp` | 5.0.0-alpha.14 |
-| `com.squareup.okhttp3:logging-interceptor` | 5.0.0-alpha.14 |
-
-### Serialization
-
-| Library | Version |
-|---|---|
-| `kotlinx-serialization-json` | 1.7.3 |
-| `com.google.code.gson:gson` | 2.11.0 |
-
-### Coroutines
-
-| Library | Version |
-|---|---|
-| `kotlinx-coroutines-android` | 1.9.0 |
-| `kotlinx-coroutines-core` | 1.9.0 |
-
-### Media Playback
-
-| Library | Version |
-|---|---|
-| `org.videolan.android:libvlc-all` | 3.6.0 (pre-built ARM + ARM64) |
-| `androidx.media3:media3-exoplayer` | 1.5.0 |
-| `androidx.media3:media3-exoplayer-hls` | 1.5.0 |
-| `androidx.media3:media3-exoplayer-dash` | 1.5.0 |
-| `androidx.media3:media3-ui` | 1.5.0 |
-| `androidx.media3:media3-session` | 1.5.0 |
-
-### Image Loading
-
-| Library | Version |
-|---|---|
-| `io.coil-kt:coil-compose` | 2.7.0 |
-
-### Background Work
-
-| Library | Version |
-|---|---|
-| `androidx.work:work-runtime-ktx` | 2.10.0 |
-
-### Logging
-
-| Library | Version |
-|---|---|
-| `com.jakewharton.timber:timber` | 5.0.1 |
+The app schedules a matching stop task using the planned duration of the program.
 
 ---
 
-## 17. Key Design Decisions & Notes
+## 10. TV-Centric D-Pad Navigation and Focus System
 
-### LibVLC as Primary Player
+Standard Jetpack Compose focus layouts do not always handle TV D-pad inputs correctly. To ensure smooth navigation on Firesticks, the app uses a custom focus system.
 
-LibVLC 3.6.0 was chosen over ExoPlayer as the primary engine because:
-- Handles the widest variety of IPTV stream formats (MPEG-TS, HLS, RTSP, MMS, RTMP) without custom extractors.
-- Built-in `:sout` stream-copy for DVR recording without an external FFmpeg binary.
-- `mediacodec_ndk` hardware acceleration works reliably on FireOS without the MediaCodec quirks that affect ExoPlayer on Firestick.
+```
+                    ┌─────────────────────────┐
+                    │    dylandosFocusable    │
+                    └───────────┬─────────────┘
+                                │
+        ┌───────────────────────┼───────────────────────┐
+        ▼                       ▼                       ▼
+┌───────────────┐       ┌───────────────┐       ┌───────────────┐
+│Scale: 1.08x   │       │Cyan border    │       │Intercept Center
+│(Spring-damped)│       │(150ms fade)   │       │Enter keys     │
+└───────────────┘       └───────────────┘       └───────────────┘
+```
 
-### Dual-Mode DVR (Direct + TEE)
+### The `dylandosFocusable` Modifier
+All focusable items on screens use the `dylandosFocusable` modifier. This modifier applies key TV optimizations:
 
-The TEE mode (piggy-backing on `PlayerRecordingBridge`) prevents opening a duplicate network connection to servers that enforce single-connection policies — a common restriction on budget IPTV providers.
+1. **Focus Glow and Borders:** Fades in a neon-cyan border (`#00D4FF`) over 150 milliseconds.
+2. **Spring Scale:** Smoothly scales the focused element size to `1.08f` using a spring animation to indicate focus.
+3. **Key Interception:** Intercepts `DirectionCenter`, `Enter`, and `NumPadEnter` key events on physical remotes and routes them to the element's click action:
 
-### OTG Storage Without SAF
+```kotlin
+.onKeyEvent { keyEvent ->
+    if (keyEvent.type == KeyEventType.KeyUp &&
+        (keyEvent.key == Key.DirectionCenter || keyEvent.key == Key.Enter ||
+         keyEvent.key == Key.NumPadEnter)) {
+        onClick()
+        true
+    } else false
+}
+```
 
-`StorageDetector` tries direct filesystem paths before falling back to SAF `DocumentFile`. On FireOS, SAF URIs for USB drives can fail silently after a reboot, so direct paths (`/mnt/usb_storage/...`) are preferred when accessible.
+### Focus Grouping and State
+* **`dylandosFocusGroup()` Modifier:** Prevents the D-pad from leaving specific containers (e.g. sidebars) unexpectedly.
+* **`FocusStateRepository`:** A global singleton that tracks active focus groups. On the playback screen, it suppresses default D-pad movements when player overlays are hidden.
+* **`KeyEventRouter`:** Manages custom focus moves on complex grids, such as the `EpgCanvasGrid`, where standard Compose item layouts would cause performance delays.
 
-### Coil Memory Cache at 8% RAM
+---
 
-Channel logos and VOD poster bitmaps were identified as the primary cause of RSS spikes on Firestick 2 GB devices. The 8% cap prevents OOM while the disk cache ensures images load instantly after the first fetch.
+## 11. Over-The-Air (OTA) Update System
 
-### WorkManager Manual Init
+The application checks for updates using a dedicated OkHttpClient to parse version metadata from a GitHub Gist.
 
-The `androidx.startup:InitializationProvider` is removed from the manifest and WorkManager is initialized manually in `DylandosApp` to support Hilt `HiltWorkerFactory` injection — required for `@HiltWorker` workers.
+```
+ Launch check ──► Query GitHub Gist API URL ──► Parse first JSON file found
+                                                        │
+                                                        ▼
+ Update Available ◄── Check if remote versionCode > current versionCode
+         │
+         ▼
+ User accepts prompt ──► Download APK via DownloadManager ──► Validate SHA-256
+                                                                     │
+                                                                     ▼
+ Trigger System Installer ◄── Register FileProvider URI ◄────────────┘
+```
 
-### KSP over KAPT
+### OTA Payload Format
+The update checker supports legacy configurations and version formats:
 
-KSP is used for all annotation processing (Hilt, Room) instead of the deprecated KAPT processor, providing approximately 40% faster builds.
+```json
+{
+  "versionCode": 67,
+  "versionName": "4.6.8",
+  "minSdkVersion": 21,
+  "releaseNotes": "1. LibVLC + Media3 playback\n2. Optimizes focus\n3. Resolves 4K buffering",
+  "flavors": {
+    "firestick": {
+      "apkUrl": "https://www.dropbox.com/scl/fi/firestick_release.apk?dl=1",
+      "sha256": "4b7b25712e5c8e312a02e604f86d8b2d87e076722d561a355152a5c829db212e"
+    },
+    "premium": {
+      "apkUrl": "https://www.dropbox.com/scl/fi/premium_release.apk?dl=1",
+      "sha256": "8c7f21226e3c8d352b02e604f86d8b2d87e076722d561a355152a5c829db52ef"
+    }
+  }
+}
+```
 
-### Debug ABI Override
+### Update Flow Tasks
+1. **Metadata Query:** Reads the JSON payload from the Gist.
+2. **SHA-256 Check:** Computes the hash of the downloaded file and verifies it against the `sha256` value in the JSON payload.
+3. **Trigger Installation:** Uses `FileProvider` to register a safe URI (`com.dylandos.iptv.ultimate.fileprovider`) and starts the system package installer:
 
-Debug builds explicitly include all four ABIs (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`) to support LDPlayer 9 (x86_64 emulator). Without this override, LibVLC JNI fails with `UnsatisfiedLinkError` on x86 hosts because the release flavor strips the x86_64 `.so`.
+```kotlin
+val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+    data = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+    flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK
+}
+context.startActivity(intent)
+```
 
-### Gradle Cache Busting
+---
 
-When removing or changing dependencies, always run with `--no-build-cache --no-configuration-cache --refresh-dependencies` to force fresh dependency resolution. The Gradle build cache can hold stale resolutions that cause build failures even after `build.gradle.kts` is updated.
+## 12. Permissions, Hardware & Android Manifest
+
+The `AndroidManifest.xml` configuration uses specific flags and overrides to maintain TV and FireOS compatibility.
+
+### Manifest Excerpt & Overrides
+```xml
+<!-- Required Permissions -->
+<uses-permission android:name="android.permission.INTERNET" />
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+<uses-permission android:name="android.permission.WAKE_LOCK" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+<uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+<!-- Optional Hardware features for leanback compatibility -->
+<uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+<uses-feature android:name="android.software.leanback" android:required="false" />
+<uses-feature android:name="android.hardware.type.television" android:required="false" />
+<uses-feature android:name="android.hardware.wifi" android:required="false" />
+<uses-feature android:name="android.hardware.usb.host" android:required="false" />
+```
+
+### Essential Application Flags
+
+* **`hardwareAccelerated="true"`:** Ensures smooth transition animations and border overlays on lower-performance TV processors.
+* **`largeHeap="true"`:** Allocates more memory to the app process to prevent OOM errors when decoding large image files or managing network buffers.
+* **`usesCleartextTraffic="true"`:** Allows HTTP playback, which is required because many IPTV providers do not use secure HTTPS streams.
+
+---
+
+## 13. AI Vibe-Coding and Upgrade Guidelines
+
+When modifying this repository, AI agents and automated coding tools must follow these rules to maintain stability and prevent build or runtime errors.
+
+### Dependency Safety Rule
+Do not change OkHttp or Coil versions unless they are updated together. Coil 2.7.0 is compiled for OkHttp 4.x. Upgrading the OkHttp library to 5.x will break image loading, causing network requests to fail silently.
+
+### Gradle Cache Resolution
+If you see unexpected build errors after changing configuration scripts, clear the dependency cache:
+
+```powershell
+# Run Gradle sync with cache bypass flags
+./gradlew clean assembleDebug --no-build-cache --no-configuration-cache --refresh-dependencies
+```
+
+### Proguard Rules
+Native LibVLC JNI hooks must not be renamed or optimized. Add the following rules in `proguard-rules.pro`:
+
+```proguard
+# Keep VLC classes and native methods
+-keep class org.videolan.libvlc.** { *; }
+-keepclassmembers class org.videolan.libvlc.** {
+    native <methods>;
+}
+
+# Keep Room database and DAO code
+-keep class * extends androidx.room.RoomDatabase
+-dontwarn androidx.room.paging.**
+```
+
+### TV Safe Zone Margins
+When editing screens or components:
+* Keep layouts within the TV "overscan safe zone" (a 5% margin around the screen edges).
+* Avoid layouts that require vertical scrolling to show key buttons. Keep elements on screen where possible to optimize navigation.
+* Ensure focused elements are scrolled into view when a D-pad navigation event occurs.
+* Design all dialog windows to capture focus, preventing the focus from moving to elements behind the dialog.

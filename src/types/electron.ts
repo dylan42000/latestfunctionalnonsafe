@@ -17,8 +17,19 @@ export interface ElectronAPI {
     writeData: (filename: string, data: string) => Promise<void>;
   };
   net: {
-    fetchJson: <T = unknown>(url: string, headers?: Record<string, string>, timeoutMs?: number) => Promise<T>;
-    fetchText: (url: string, headers?: Record<string, string>, timeoutMs?: number) => Promise<string>;
+    fetchJson: <T = unknown>(
+      url: string,
+      headers?: Record<string, string>,
+      timeoutMs?: number,
+      requestId?: string
+    ) => Promise<T>;
+    fetchText: (
+      url: string,
+      headers?: Record<string, string>,
+      timeoutMs?: number,
+      requestId?: string
+    ) => Promise<string>;
+    abort?: (requestId: string) => Promise<{ aborted: boolean }>;
   };
   settingsSync: (patch: Record<string, unknown>) => Promise<void>;
   version?: string;
@@ -29,7 +40,15 @@ export interface ElectronAPI {
   readFile?: (filePath: string) => Promise<string>;
   // ── DVR control ────────────────────────────────────────────────────────
   dvr?: {
-    startRecording: (opts: { streamUrl: string; outputPath: string; channelName?: string }) => Promise<{ success: boolean; recordingId?: string; error?: string }>;
+    startRecording: (opts: {
+      streamUrl: string;
+      outputPath?: string;
+      channelName?: string;
+      programTitle?: string;
+      recordingId?: string;
+      durationSeconds?: number;
+      customOutputDir?: string;
+    }) => Promise<{ success: boolean; recordingId?: string; duplicate?: boolean; error?: string }>;
     stopRecording: (recordingId: string) => Promise<{ success: boolean }>;
     getRecordings: () => Promise<any[]>;
     getStatus: () => Promise<any>;
