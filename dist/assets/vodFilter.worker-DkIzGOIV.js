@@ -1,1 +1,0 @@
-(function(){"use strict";self.onmessage=o=>{const{items:a,query:n,categoryId:e}=o.data,t=n.toLowerCase().trim(),f=a.filter(s=>{var r;return!(e&&s.category_id!==e||t&&!((r=s.name)!=null&&r.toLowerCase().includes(t)))});self.postMessage(f)}})();
