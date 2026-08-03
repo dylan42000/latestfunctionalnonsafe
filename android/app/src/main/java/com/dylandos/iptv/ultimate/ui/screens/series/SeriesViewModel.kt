@@ -416,6 +416,8 @@ class SeriesViewModel @Inject constructor(
 
     fun onNavigatedToDetail() {
         _navigateToDetail.value = null
+        xtreamRepository.pendingOpenSeries = null
+        xtreamRepository.pendingOpenSeriesId = null
     }
 
     fun moveFocus(dRow: Int, dCol: Int) {
@@ -525,7 +527,8 @@ class SeriesViewModel @Inject constructor(
         detailLoadJob?.cancel()
         loadingSeriesId = null
         xtreamRepository.rememberSeries(listOf(series))
-        xtreamRepository.pendingOpenSeries = series
+        xtreamRepository.pendingOpenSeries = null
+        xtreamRepository.pendingOpenSeriesId = null
         _uiState.value = _uiState.value.copy(
             selectedSeries = series,
             seriesDetail = null,
@@ -616,6 +619,9 @@ class SeriesViewModel @Inject constructor(
     fun closePopup() {
         detailLoadJob?.cancel()
         loadingSeriesId = null
+        xtreamRepository.pendingOpenSeries = null
+        xtreamRepository.pendingOpenSeriesId = null
+        _navigateToDetail.value = null
         _uiState.value = _uiState.value.copy(showPopup = false, selectedSeries = null)
     }
 

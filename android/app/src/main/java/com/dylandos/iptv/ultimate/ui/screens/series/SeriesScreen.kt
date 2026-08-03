@@ -1360,7 +1360,7 @@ private fun SeriesDetailTwoPane(
         runCatching { firstEpisodeFr.requestFocus() }
     }
 
-    LaunchedEffect(orderedSeasons.size, resumeEpisode?.episodeId, selectedSeason) {
+    LaunchedEffect(detail, resumeEpisode?.episodeId) {
         // Retry until Resume / first season accepts focus. Detail + seasons often
         // compose after the first frame on Firestick — a short window forced users
         // to press Center before D-pad worked.

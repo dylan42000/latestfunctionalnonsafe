@@ -505,12 +505,16 @@ fun PlayerScreen(
     // Keeping this single source prevents index drift between UI rows and Enter handling.
     val enhancedSubtitleTracks = remember(subtitleTracks, isLive) {
         val disableEntry = Pair(-1, "Disable CC / Subtitles")
-        listOf(disableEntry) + subtitleTracks.map { track ->
+        val validTracks = subtitleTracks.filter { it.id >= 0 }
+        listOf(disableEntry) + validTracks.map { track ->
             val rawName = track.name ?: ""
             val displayName = when {
-                rawName.isBlank() -> if (isLive) "Closed Caption" else "Subtitle ${track.id}"
-                rawName.equals("Track 1", ignoreCase = true) ||
-                    rawName.equals("Track 2", ignoreCase = true) -> {
+                rawName.isBlank() -> if (isLive) "Closed Caption (${track.id})" else "Subtitle ${track.id}"
+                rawName.contains("Track 1", ignoreCase = true) ||
+                    rawName.contains("Track 2", ignoreCase = true) ||
+                    rawName.contains("CC", ignoreCase = true) ||
+                    rawName.contains("CEA", ignoreCase = true) ||
+                    rawName.contains("Teletext", ignoreCase = true) -> {
                     if (isLive) "CC $rawName" else rawName
                 }
                 else -> rawName
@@ -1823,7 +1827,7 @@ fun PlayerScreen(
         when {
             useMpvPrimary -> mpvAudioTracks
             useExoFallback -> media3AudioTracks
-            else -> audioTracks.map { it.id to (it.name ?: "Audio ${it.id}") }
+            else -> audioTracks.filter { it.id >= 0 }.map { it.id to (it.name ?: "Audio ${it.id}") }
         }
     }
 
@@ -2002,8 +2006,39 @@ fun PlayerScreen(
                                             showSubtitlePicker = !showSubtitlePicker
                                         }
                                     }
+                                    if (showSubtitlePicker) {
+                                        val activeId = when {
+                                            useMpvPrimary -> mpvPlaybackState.currentSubtitleTrack
+                                            useExoFallback -> selectedMedia3SubtitleId
+                                            else -> try { mediaPlayer?.spuTrack ?: -1 } catch (_: Exception) { -1 }
+                                        }
+                                        val idx = currentSubtitleTracks.indexOfFirst { it.first == activeId }
+                                        subtitlePickerFocusIndex = if (idx >= 0) idx else 0
+                                    }
                                 }
-                                4 -> showAudioPicker = !showAudioPicker
+                                4 -> {
+                                    when {
+                                        useExoFallback || useMpvPrimary ->
+                                            showAudioPicker = !showAudioPicker
+                                        else -> {
+                                            audioTracks = try {
+                                                mediaPlayer?.audioTracks?.toList() ?: emptyList()
+                                            } catch (_: Exception) {
+                                                emptyList()
+                                            }
+                                            showAudioPicker = !showAudioPicker
+                                        }
+                                    }
+                                    if (showAudioPicker) {
+                                        val activeId = when {
+                                            useMpvPrimary -> mpvPlaybackState.currentAudioTrack
+                                            useExoFallback -> selectedMedia3AudioId
+                                            else -> try { mediaPlayer?.audioTrack ?: -1 } catch (_: Exception) { -1 }
+                                        }
+                                        val idx = currentAudioTracks.indexOfFirst { it.first == activeId }
+                                        audioPickerFocusIndex = if (idx >= 0) idx else 0
+                                    }
+                                }
                                 5 -> {
                                     toggleDvrRecordingFromPlayer()
                                 }

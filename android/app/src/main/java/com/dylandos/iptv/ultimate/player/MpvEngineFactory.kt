@@ -94,28 +94,41 @@ class MpvEngineFactory @Inject constructor(
      * These handle hardware decoding, demuxer settings, and general behavior.
      */
     private fun getBaseOptions(): Map<String, String> = mapOf(
-        // === Hardware Decoding ===
+        // === Hardware Decoding & Video Rendering Pipeline ===
         // Firestick: mediacodec-copy alone blackscreens some Netflix-style HEVC/10-bit
         // VOD while audio still plays. "auto" lets mpv fall back; recovery cycles further.
         "hwdec" to "auto",
         "hwdec-codecs" to "h264,hevc,mpeg2video,mpeg4,vp8,vp9",
+        "vd-lavc-threads" to "4",
+        "vd-lavc-dr" to "yes",
 
-        // === Video Output ===
+        // === Video Output & OpenGL ES Optimization ===
         "vo" to "gpu",
         "gpu-context" to "android",
+        "gpu-api" to "opengl",
+        "opengl-es" to "yes",
+        "opengl-pbo" to "yes",
         // Required so gpu VO paints into the Android Surface from attachSurface().
         "force-window" to "yes",
+        "video-sync" to "audio",
+        "framedrop" to "vo",
 
         // === Audio Output ===
         "ao" to "opensles,audiotrack",
 
-        // === Demuxer ===
-        "demuxer-max-bytes" to "50MiB",
-        "demuxer-max-back-bytes" to "25MiB",
+        // === Demuxer & Network Resilience ===
+        "demuxer-max-bytes" to "128MiB",
+        "demuxer-max-back-bytes" to "32MiB",
+        "demuxer-readahead-secs" to "60",
+        "stream-buffer-size" to "4MiB",
+        "network-timeout" to "15",
+        "http-persistent-connection" to "yes",
+        "tls-verify" to "no",
+        "demuxer-lavf-o" to "reconnect=1,reconnect_at_eof=1,reconnect_streamed=1,reconnect_delay_max=5",
 
         // === Cache ===
         "cache" to "yes",
-        "cache-secs" to "30",
+        "cache-secs" to "60",
 
         // === Subtitles ===
         // vo=gpu + mediacodec-copy (VOD profile) is required for softsub overlays.
@@ -164,7 +177,7 @@ class MpvEngineFactory @Inject constructor(
         "demuxer-max-back-bytes" to "5MiB",
 
         // Low latency network settings
-        "demuxer-lavf-o" to "fflags=+nobuffer+fastseek,analyzeduration=500000,probesize=500000",
+        "demuxer-lavf-o" to "fflags=+nobuffer+fastseek,analyzeduration=500000,probesize=500000,reconnect=1,reconnect_at_eof=1,reconnect_streamed=1,reconnect_delay_max=3",
 
         // Disable video filters that add latency
         "vf" to "",
@@ -196,12 +209,13 @@ class MpvEngineFactory @Inject constructor(
     private fun getVodHighQualityOptions(): Map<String, String> = mapOf(
         // Large buffer for smooth playback of high-bitrate files
         "cache-secs" to "60",
-        "demuxer-max-bytes" to "100MiB",
+        "demuxer-readahead-secs" to "60",
+        "demuxer-max-bytes" to "150MiB",
         "demuxer-max-back-bytes" to "50MiB",
 
-        // Precise seeking for frame-accurate resume
+        // Precise seeking for frame-accurate resume with framedrop
         "hr-seek" to "yes",
-        "hr-seek-framedrop" to "no",
+        "hr-seek-framedrop" to "yes",
 
         // Video post-processing — high-quality scaling
         "scale" to "ewa_lanczossharp",
@@ -231,14 +245,17 @@ class MpvEngineFactory @Inject constructor(
     )
 
     /**
-     * VOD Low-End profile — reduced processing for Firestick / low-RAM devices.
+     * VOD Low-End profile — ultra-optimized zero-lag processing for Firestick / TV devices.
      */
     private fun getVodLowEndOptions(): Map<String, String> = mapOf(
-        "cache-secs" to "15",
-        "demuxer-max-bytes" to "30MiB",
-        "demuxer-max-back-bytes" to "10MiB",
+        "cache-secs" to "60",
+        "demuxer-readahead-secs" to "60",
+        "demuxer-max-bytes" to "128MiB",
+        "demuxer-max-back-bytes" to "32MiB",
 
-        "hr-seek" to "yes",
+        // Instant keyframe seeking for smooth D-pad response
+        "hr-seek" to "no",
+        "hr-seek-framedrop" to "yes",
 
         // Prefer copy-mode first on Firestick; black-video recovery can switch.
         "hwdec" to "mediacodec-copy",
@@ -258,7 +275,8 @@ class MpvEngineFactory @Inject constructor(
         // Conservative frame dropping
         "framedrop" to "vo",
 
-        "audio-normalize-downmix" to "yes",
+        "audio-pitch-correction" to "no",
+        "audio-normalize-downmix" to "no",
         "volume-max" to "150",
     )
 

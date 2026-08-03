@@ -37,3 +37,25 @@ edits.json
 android/_mpv_extract/
 android/.kotlin/
 android/build_release_log_*.txt
+
+# Large files and vendor binaries (>100MB prevention)
+vendor/
+*.exe
+*.dll
+*.so
+*.dylib
+*.dmg
+*.msi
+*.pkg
+*.zip
+*.tar
+*.gz
+*.tgz
+*.rar
+*.7z
+*.iso
+*.bin
+*.mp4
+*.mov
+*.mkv
+*.avi
